@@ -100,7 +100,7 @@ pub fn pick_targets<'py>(
     names: &[String],
 ) -> Result<Vec<Obj<'py>>, crate::error::OpErr> {
     if !names.is_empty() {
-        return names.iter().map(|n| lookup::object(py, n)).collect();
+        return lookup::objects(py, names);
     }
     let mut out = Vec::new();
     for o in bpy(py)?.path("context.scene.objects")?.each()? {
