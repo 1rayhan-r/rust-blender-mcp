@@ -36,7 +36,12 @@ for (const [target, [os, cpu]] of Object.entries(TARGETS)) {
   const lib = os === "win32" ? "bmcp_bridge.dll" : os === "darwin" ? "libbmcp_bridge.dylib" : "libbmcp_bridge.so";
   const src = path.join(dist, `bin-${target}`, exe);
   const libSrc = path.join(dist, `bin-${target}`, lib);
-  for (const f of [src, libSrc]) if (!existsSync(f)) throw new Error(`missing ${f}`);
+  // A target whose build is not there is left out of this version.
+  if (!existsSync(src) || !existsSync(libSrc)) {
+    console.warn(`skipping ${target}: no binaries in ${dist}`);
+    delete main.optionalDependencies[`@el4cteo/rust-blender-mcp-${os}-${cpu}`];
+    continue;
+  }
   const name = `@el4cteo/rust-blender-mcp-${os}-${cpu}`;
   const dir = path.join(out, `rust-blender-mcp-${os}-${cpu}`);
   mkdirSync(path.join(dir, "bin"), { recursive: true });
