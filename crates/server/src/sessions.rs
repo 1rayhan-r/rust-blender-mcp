@@ -1,0 +1,337 @@
+//! Finds, launches and tracks Blender instances.
+
+use crate::client::Client;
+use anyhow::{Context, anyhow, bail};
+use bmcp_proto::{ExecPolicy, InstanceFile, app_dir, instances_dir};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub policy: ExecPolicy,
+    pub read_only: bool,
+    pub blender: Option<PathBuf>,
+    pub pid: Option<u32>,
+}
+
+pub struct Sessions {
+    pub cfg: Config,
+    active: Mutex<Option<Arc<Client>>>,
+    children: std::sync::Mutex<Vec<tokio::process::Child>>,
+}
+
+pub const BRIDGE_MODULE: &str = "bmcp_bridge";
+
+/// Every instance file currently on disk, newest first, interactive before headless.
+pub fn discover() -> Vec<InstanceFile> {
+    let mut found: Vec<InstanceFile> = std::fs::read_dir(instances_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| std::fs::read(e.path()).ok())
+        .filter_map(|b| serde_json::from_slice(&b).ok())
+        .collect();
+    found.sort_by_key(|i: &InstanceFile| (i.headless, std::cmp::Reverse(i.started_unix)));
+    found
+}
+
+fn forget(info: &InstanceFile) {
+    let _ = std::fs::remove_file(instances_dir().join(format!("{}.json", info.pid)));
+}
+
+/// Locates the Blender executable: explicit path, BLENDER_PATH, the newest
+/// install in the standard location, then PATH.
+pub fn find_blender(explicit: Option<&Path>) -> anyhow::Result<PathBuf> {
+    if let Some(p) = explicit {
+        if p.is_file() {
+            return Ok(p.to_path_buf());
+        }
+        bail!("Blender not found at {}", p.display());
+    }
+    let mut candidates: Vec<(Vec<u32>, PathBuf)> = Vec::new();
+    let mut scan = |root: PathBuf, exe: &str| {
+        for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let exe = entry.path().join(exe);
+            if name.to_lowercase().starts_with("blender") && exe.is_file() {
+                let version = name
+                    .split(|c: char| !c.is_ascii_digit())
+                    .filter_map(|p| p.parse().ok())
+                    .collect();
+                candidates.push((version, exe));
+            }
+        }
+    };
+    if cfg!(windows) {
+        for var in ["ProgramFiles", "ProgramW6432"] {
+            if let Ok(pf) = std::env::var(var) {
+                scan(PathBuf::from(pf).join("Blender Foundation"), "blender.exe");
+            }
+        }
+    } else if cfg!(target_os = "macos") {
+        scan(PathBuf::from("/Applications"), "Contents/MacOS/Blender");
+    } else {
+        scan(PathBuf::from("/opt"), "blender");
+    }
+    candidates.sort();
+    if let Some((_, exe)) = candidates.pop() {
+        return Ok(exe);
+    }
+    let name = if cfg!(windows) {
+        "blender.exe"
+    } else {
+        "blender"
+    };
+    std::env::var_os("PATH")
+        .and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|d| d.join(name))
+                .find(|p| p.is_file())
+        })
+        .ok_or_else(|| anyhow!("Blender not found. Pass --blender or set BLENDER_PATH."))
+}
+
+/// Name of this platform in release assets and in the extension manifest.
+pub fn platform() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => "windows-x64",
+        ("windows", _) => "windows-arm64",
+        ("macos", "aarch64") => "macos-arm64",
+        ("macos", _) => "macos-x64",
+        (_, "aarch64") => "linux-arm64",
+        _ => "linux-x64",
+    }
+}
+
+/// Path of the bridge library: next to this executable when it ships with
+/// it, otherwise the one of this version from the GitHub release, fetched
+/// once (a `cargo install` builds the server only).
+pub fn bridge_library() -> anyhow::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let dir = exe.parent().context("executable has no parent directory")?;
+    let names: &[&str] = if cfg!(windows) {
+        &["bmcp_bridge.dll", "bmcp_bridge.pyd"]
+    } else if cfg!(target_os = "macos") {
+        &["libbmcp_bridge.dylib", "bmcp_bridge.so"]
+    } else {
+        &["libbmcp_bridge.so", "bmcp_bridge.so"]
+    };
+    if let Some(found) = names.iter().map(|n| dir.join(n)).find(|p| p.is_file()) {
+        return Ok(found);
+    }
+    let version = env!("CARGO_PKG_VERSION");
+    let cached = app_dir()
+        .join("download")
+        .join(version)
+        .join(module_file_name());
+    if cached.is_file() {
+        return Ok(cached);
+    }
+    let ext = if cfg!(windows) { "pyd" } else { "so" };
+    let url = format!(
+        "{}/releases/download/v{version}/bmcp_bridge-{}.{ext}",
+        env!("CARGO_PKG_REPOSITORY"),
+        platform()
+    );
+    eprintln!("Fetching the Blender bridge: {url}");
+    let fetch = || -> anyhow::Result<()> {
+        let mut bytes = Vec::new();
+        ureq::get(&url)
+            .call()?
+            .body_mut()
+            .as_reader()
+            .read_to_end(&mut bytes)?;
+        anyhow::ensure!(
+            bytes.len() > 100_000,
+            "the download is too small to be the bridge"
+        );
+        std::fs::create_dir_all(cached.parent().context("parent")?)?;
+        let part = cached.with_extension("part");
+        std::fs::write(&part, &bytes)?;
+        std::fs::rename(&part, &cached)?;
+        Ok(())
+    };
+    fetch().with_context(|| {
+        format!(
+            "no bridge library next to {} and it could not be downloaded from {url}",
+            exe.display()
+        )
+    })?;
+    Ok(cached)
+}
+
+pub fn module_file_name() -> &'static str {
+    if cfg!(windows) {
+        "bmcp_bridge.pyd"
+    } else {
+        "bmcp_bridge.so"
+    }
+}
+
+/// Copies the bridge into a private directory Blender can import it from.
+/// Windows locks a loaded module, so a changed build gets a fresh directory.
+fn runtime_bridge_dir() -> anyhow::Result<PathBuf> {
+    let src = bridge_library()?;
+    let meta = std::fs::metadata(&src)?;
+    let stamp = meta
+        .modified()
+        .ok()
+        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    let dir = app_dir().join("bridge").join(format!(
+        "{}-{}-{}",
+        env!("CARGO_PKG_VERSION"),
+        meta.len(),
+        stamp.unwrap_or(0)
+    ));
+    let dst = dir.join(module_file_name());
+    if !dst.is_file() {
+        std::fs::create_dir_all(&dir)?;
+        std::fs::copy(&src, &dst)
+            .with_context(|| format!("copying bridge to {}", dst.display()))?;
+    }
+    Ok(dir)
+}
+
+impl Drop for Sessions {
+    /// The headless instances this server started die with it: take their
+    /// entries out of the instance list too.
+    fn drop(&mut self) {
+        if let Ok(children) = self.children.lock() {
+            for pid in children.iter().filter_map(|c| c.id()) {
+                let _ = std::fs::remove_file(instances_dir().join(format!("{pid}.json")));
+            }
+        }
+    }
+}
+
+impl Sessions {
+    pub fn new(cfg: Config) -> Self {
+        Self {
+            cfg,
+            active: Mutex::new(None),
+            children: Default::default(),
+        }
+    }
+
+    async fn connect(&self, info: InstanceFile) -> anyhow::Result<Arc<Client>> {
+        Client::connect(info, self.cfg.policy, self.cfg.read_only).await
+    }
+
+    /// The connection tools should use, connecting on demand.
+    pub async fn client(&self) -> anyhow::Result<Arc<Client>> {
+        let mut active = self.active.lock().await;
+        if let Some(c) = active.as_ref().filter(|c| !c.is_closed()) {
+            return Ok(c.clone());
+        }
+        *active = None;
+        let mut last_err = None;
+        for info in discover() {
+            if self.cfg.pid.is_some_and(|p| p != info.pid) {
+                continue;
+            }
+            match self.connect(info.clone()).await {
+                Ok(c) => {
+                    *active = Some(c.clone());
+                    return Ok(c);
+                }
+                Err(e) => {
+                    // A leftover file from a Blender that is gone.
+                    let gone = e.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                        matches!(
+                            io.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                        )
+                    });
+                    if gone {
+                        forget(&info);
+                    }
+                    last_err = Some(e);
+                }
+            }
+        }
+        match last_err {
+            Some(e) => Err(anyhow!("no reachable Blender instance ({e:#}).")),
+            None => Err(anyhow!("no Blender instance found.")),
+        }
+    }
+
+    pub async fn drop_active(&self) {
+        *self.active.lock().await = None;
+    }
+
+    pub async fn active_pid(&self) -> Option<u32> {
+        self.active
+            .lock()
+            .await
+            .as_ref()
+            .filter(|c| !c.is_closed())
+            .map(|c| c.info.pid)
+    }
+
+    pub async fn select(&self, pid: u32) -> anyhow::Result<Arc<Client>> {
+        let info = discover()
+            .into_iter()
+            .find(|i| i.pid == pid)
+            .ok_or_else(|| anyhow!("no instance with pid {pid}"))?;
+        let client = self.connect(info).await?;
+        *self.active.lock().await = Some(client.clone());
+        Ok(client)
+    }
+
+    /// Starts Blender with the bridge loaded and makes it the active instance.
+    pub async fn launch(&self, headless: bool, file: Option<&str>) -> anyhow::Result<Arc<Client>> {
+        let blender = find_blender(self.cfg.blender.as_deref())?;
+        let dir = runtime_bridge_dir()?;
+        let dir_literal = serde_json::to_string(&dir.to_string_lossy())?;
+        let entry = if headless {
+            "serve_forever()"
+        } else {
+            "start()"
+        };
+        let expr = format!(
+            "import sys; [m.stop() for n, m in list(sys.modules.items()) if n.endswith('.{BRIDGE_MODULE}') and hasattr(m, 'stop')]; sys.__dict__.pop('_bmcp_bridge_pipe', None); sys.path.insert(0, {dir_literal}); import {BRIDGE_MODULE}; {BRIDGE_MODULE}.{entry}"
+        );
+        let mut cmd = tokio::process::Command::new(&blender);
+        if headless {
+            cmd.arg("--background");
+        }
+        if let Some(f) = file {
+            if !Path::new(f).is_file() {
+                bail!("file not found: {f}");
+            }
+            cmd.arg(f);
+        }
+        cmd.arg("--python-expr").arg(expr);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // Headless instances belong to this server; interactive ones to the user.
+        cmd.kill_on_drop(headless);
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("starting {}", blender.display()))?;
+        let pid = child.id().context("Blender exited immediately")?;
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let info = loop {
+            if let Some(info) = discover().into_iter().find(|i| i.pid == pid) {
+                break info;
+            }
+            if let Some(status) = child.try_wait()? {
+                bail!("Blender exited during startup ({status})");
+            }
+            if Instant::now() > deadline {
+                bail!("Blender did not start the bridge within 90 s");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        self.children.lock().unwrap().push(child);
+        let client = self.connect(info).await?;
+        *self.active.lock().await = Some(client.clone());
+        Ok(client)
+    }
+}

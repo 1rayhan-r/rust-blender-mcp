@@ -1,0 +1,159 @@
+mod assets;
+mod client;
+mod images;
+mod sessions;
+mod setup;
+mod tools;
+
+use anyhow::Context;
+use bmcp_proto::{ExecPolicy, Op};
+use clap::{Args, Parser, Subcommand};
+use rmcp::ServiceExt;
+use sessions::{Config, Sessions};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Parser)]
+#[command(
+    name = "rust-blender-mcp",
+    version,
+    about = "MCP server for Blender, written in Rust"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+    #[command(flatten)]
+    opts: Opts,
+}
+
+#[derive(Args, Clone)]
+struct Opts {
+    /// What Python scripts may do: off, guarded or full.
+    #[arg(
+        long = "exec",
+        env = "BMCP_EXEC",
+        default_value = "guarded",
+        global = true
+    )]
+    exec: ExecPolicy,
+    /// Refuse every operation that changes the scene or writes files.
+    #[arg(long, env = "BMCP_READ_ONLY", global = true)]
+    read_only: bool,
+    /// Path to the Blender executable used when launching instances.
+    #[arg(long, env = "BLENDER_PATH", global = true)]
+    blender: Option<PathBuf>,
+    /// Only talk to the Blender process with this pid.
+    #[arg(long, global = true)]
+    pid: Option<u32>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the MCP server on stdio (the default).
+    Serve,
+    /// List running Blender instances.
+    Instances,
+    /// Install the Blender extension that hosts the bridge and enable it.
+    Install {
+        /// Only write the extension zip to this path instead of installing it.
+        #[arg(long)]
+        zip: Option<PathBuf>,
+    },
+    /// Remove the Blender extension.
+    Uninstall,
+    /// Check Blender, the extension, the bridge and running instances.
+    Doctor,
+    /// Start an interactive Blender with the bridge loaded, without installing anything.
+    Launch {
+        /// A .blend file to open.
+        file: Option<String>,
+    },
+    /// Send one raw operation as JSON and print the reply (for debugging).
+    Call {
+        /// For example: '{"Exec":{"code":"1+1"}}' or '"Ping"'
+        op: String,
+        /// Launch a headless Blender if none is running.
+        #[arg(long)]
+        launch: bool,
+        /// Write returned images here, composed as the MCP tool would.
+        #[arg(long)]
+        save: Option<PathBuf>,
+    },
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let cfg = Config {
+        policy: cli.opts.exec,
+        read_only: cli.opts.read_only,
+        blender: cli.opts.blender.clone(),
+        pid: cli.opts.pid,
+    };
+    let sessions = Arc::new(Sessions::new(cfg));
+    match cli.command.unwrap_or(Command::Serve) {
+        Command::Serve => {
+            let service = tools::BlenderServer::new(sessions)
+                .serve(rmcp::transport::stdio())
+                .await?;
+            service.waiting().await?;
+        }
+        Command::Install { zip } => setup::install(cli.opts.blender.as_deref(), zip)?,
+        Command::Uninstall => setup::uninstall(cli.opts.blender.as_deref())?,
+        Command::Doctor => setup::doctor(cli.opts.blender.as_deref(), cli.opts.exec).await?,
+        Command::Launch { file } => {
+            let client = sessions.launch(false, file.as_deref()).await?;
+            println!(
+                "Blender {} is running (pid {}).",
+                client.ack.blender_version, client.info.pid
+            );
+        }
+        Command::Instances => {
+            for i in sessions::discover() {
+                println!(
+                    "pid {} | Blender {} | {} | pipe {}",
+                    i.pid,
+                    i.blender_version,
+                    if i.headless {
+                        "headless"
+                    } else {
+                        "interactive"
+                    },
+                    i.pipe
+                );
+            }
+        }
+        Command::Call { op, launch, save } => {
+            let op: Op = serde_json::from_str(&op).context("parsing the operation JSON")?;
+            let client = match sessions.client().await {
+                Ok(c) => c,
+                Err(_) if launch => sessions.launch(true, None).await?,
+                Err(e) => return Err(e),
+            };
+            let started = std::time::Instant::now();
+            match client.call(op, None).await {
+                Ok(reply) => {
+                    println!("{}", reply.text);
+                    for b in &reply.blobs {
+                        println!("[blob {} {} {} bytes]", b.name, b.mime, b.bytes.len());
+                    }
+                    if let (Some(path), false) = (save, reply.blobs.is_empty()) {
+                        let tiles: Vec<(String, Vec<u8>)> =
+                            reply.blobs.into_iter().map(|b| (b.name, b.bytes)).collect();
+                        let jpeg = if tiles.len() == 1 {
+                            images::preview(&tiles[0].1, 2048)?
+                        } else {
+                            images::contact_sheet(&tiles, 2048)?
+                        };
+                        std::fs::write(&path, &jpeg)?;
+                        println!("[saved {} bytes to {}]", jpeg.len(), path.display());
+                    }
+                }
+                Err(client::CallError::Failed(f)) => println!("FAILED {:?}: {}", f.kind, f.message),
+                Err(client::CallError::Transport(m)) => println!("TRANSPORT: {m}"),
+            }
+            eprintln!("({:.1} ms)", started.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    Ok(())
+}

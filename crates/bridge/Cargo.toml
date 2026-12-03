@@ -1,0 +1,24 @@
+[package]
+name = "bmcp-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "bmcp_bridge"
+crate-type = ["cdylib"]
+
+[dependencies]
+bmcp-proto = { package = "rust-blender-mcp-proto", path = "../proto" }
+bmcp-geom = { path = "../geom" }
+pyo3 = { version = "0.30", features = ["abi3-py311", "extension-module", "generate-import-lib"] }
+serde.workspace = true
+serde_json.workspace = true
+interprocess.workspace = true
+getrandom.workspace = true
+crossbeam-channel = "0.5"
+bytemuck = "1"
+
+[build-dependencies]
+pyo3-build-config = "0.30"

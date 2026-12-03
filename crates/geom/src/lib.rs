@@ -1,0 +1,479 @@
+//! Pure-Rust geometry analysis on raw mesh buffers. No Blender, no Python:
+//! everything here is plain arrays in, numbers out, and unit-tested.
+
+use std::collections::HashMap;
+
+/// Raw arrays of one mesh in Blender's layout.
+#[derive(Default, Clone)]
+pub struct MeshData {
+    /// Vertex positions, xyz per vertex.
+    pub co: Vec<f32>,
+    /// Two vertex indices per edge.
+    pub edges: Vec<i32>,
+    /// Vertex index per face corner.
+    pub loop_verts: Vec<i32>,
+    /// Edge index per face corner (the edge leaving that corner).
+    pub loop_edges: Vec<i32>,
+    /// First corner of each face.
+    pub loop_start: Vec<i32>,
+    /// uv per face corner, if the mesh has a UV layer.
+    pub uv: Option<Vec<f32>>,
+}
+
+type V3 = [f64; 3];
+
+fn sub(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn cross(a: V3, b: V3) -> V3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn dot(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn len(a: V3) -> f64 {
+    dot(a, a).sqrt()
+}
+
+impl MeshData {
+    pub fn verts(&self) -> usize {
+        self.co.len() / 3
+    }
+    pub fn edge_count(&self) -> usize {
+        self.edges.len() / 2
+    }
+    pub fn faces(&self) -> usize {
+        self.loop_start.len()
+    }
+    pub fn corners(&self) -> usize {
+        self.loop_verts.len()
+    }
+    /// Corner range of a face.
+    pub fn face(&self, i: usize) -> std::ops::Range<usize> {
+        let start = self.loop_start[i] as usize;
+        let end = self
+            .loop_start
+            .get(i + 1)
+            .map(|s| *s as usize)
+            .unwrap_or(self.corners());
+        start..end.max(start)
+    }
+    pub fn point(&self, i: usize) -> V3 {
+        [
+            self.co[i * 3] as f64,
+            self.co[i * 3 + 1] as f64,
+            self.co[i * 3 + 2] as f64,
+        ]
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct UvStats {
+    /// Face corners whose uv lies outside the 0-1 square.
+    pub outside: usize,
+    /// Faces with real area in 3D but none in UV space.
+    pub collapsed_faces: usize,
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Analysis {
+    pub verts: usize,
+    pub edges: usize,
+    pub faces: usize,
+    pub tris: usize,
+    pub quads: usize,
+    pub ngons: usize,
+    /// Edges used by exactly one face: the mesh is open there.
+    pub boundary_edges: usize,
+    /// Edges shared by three or more faces.
+    pub nonmanifold_edges: usize,
+    /// Edges used by no face.
+    pub wire_edges: usize,
+    /// Vertices used by no edge.
+    pub loose_verts: usize,
+    /// Two-face edges whose faces wind the same way: one of them is flipped.
+    pub flipped_edges: usize,
+    pub degenerate_faces: usize,
+    pub zero_length_edges: usize,
+    /// Vertices sharing a position with another vertex.
+    pub duplicate_verts: usize,
+    /// Connected pieces (loose vertices not counted).
+    pub shells: usize,
+    /// No boundary, non-manifold or wire edges and at least one face.
+    pub closed: bool,
+    /// Signed volume; meaningful when closed. Negative means inside-out.
+    pub volume: f64,
+    pub area: f64,
+    pub size: [f64; 3],
+    pub uv: Option<UvStats>,
+}
+
+impl Analysis {
+    pub fn watertight(&self) -> bool {
+        self.closed && self.flipped_edges == 0
+    }
+}
+
+fn find(parent: &mut [u32], mut x: u32) -> u32 {
+    while parent[x as usize] != x {
+        parent[x as usize] = parent[parent[x as usize] as usize];
+        x = parent[x as usize];
+    }
+    x
+}
+
+pub fn analyze(m: &MeshData) -> Analysis {
+    let (nv, ne, nf) = (m.verts(), m.edge_count(), m.faces());
+    let mut a = Analysis {
+        verts: nv,
+        edges: ne,
+        faces: nf,
+        ..Default::default()
+    };
+    if nv == 0 {
+        return a;
+    }
+    let mut min = [f64::MAX; 3];
+    let mut max = [f64::MIN; 3];
+    for i in 0..nv {
+        let p = m.point(i);
+        for k in 0..3 {
+            min[k] = min[k].min(p[k]);
+            max[k] = max[k].max(p[k]);
+        }
+    }
+    a.size = sub(max, min);
+    let diag = len(a.size).max(1e-12);
+
+    // Per edge: how many faces use it, and the direction the first one took.
+    let mut edge_faces = vec![0u32; ne];
+    let mut edge_dir = vec![0i8; ne];
+    let mut area_eps_hits = 0usize;
+    let area_eps = diag * diag * 1e-12;
+    let mut uv = m.uv.as_ref().map(|_| UvStats::default());
+    for f in 0..nf {
+        let r = m.face(f);
+        let n = r.len();
+        match n {
+            0..=2 => {
+                a.degenerate_faces += 1;
+                continue;
+            }
+            3 => a.tris += 1,
+            4 => {
+                a.quads += 1;
+                a.tris += 2;
+            }
+            _ => {
+                a.ngons += 1;
+                a.tris += n - 2;
+            }
+        }
+        // Newell's method: area vector of a planar or near-planar polygon.
+        let mut normal = [0.0; 3];
+        let origin = m.point(m.loop_verts[r.start] as usize);
+        for c in r.clone() {
+            let next = if c + 1 == r.end { r.start } else { c + 1 };
+            let (v0, v1) = (m.loop_verts[c] as usize, m.loop_verts[next] as usize);
+            let (p0, p1) = (m.point(v0), m.point(v1));
+            let x = cross(p0, p1);
+            for k in 0..3 {
+                normal[k] += x[k];
+            }
+            // Signed volume of the tetrahedron (origin of space, p0, p1) fan.
+            if c != r.start && next != r.start {
+                a.volume += dot(origin, cross(p0, p1)) / 6.0;
+            }
+            let e = m.loop_edges[c] as usize;
+            if e < ne {
+                let dir: i8 = if m.edges[e * 2] as usize == v0 { 1 } else { -1 };
+                edge_faces[e] += 1;
+                if edge_faces[e] == 1 {
+                    edge_dir[e] = dir;
+                } else if edge_faces[e] == 2 && edge_dir[e] == dir {
+                    a.flipped_edges += 1;
+                }
+            }
+        }
+        let face_area = len(normal) / 2.0;
+        a.area += face_area;
+        if face_area < area_eps {
+            area_eps_hits += 1;
+        } else if let (Some(stats), Some(uvs)) = (uv.as_mut(), m.uv.as_ref()) {
+            let mut uv_area = 0.0f64;
+            for c in r.clone() {
+                let next = if c + 1 == r.end { r.start } else { c + 1 };
+                let (u0, v0) = (uvs[c * 2] as f64, uvs[c * 2 + 1] as f64);
+                let (u1, v1) = (uvs[next * 2] as f64, uvs[next * 2 + 1] as f64);
+                uv_area += u0 * v1 - u1 * v0;
+            }
+            if uv_area.abs() < 1e-12 {
+                stats.collapsed_faces += 1;
+            }
+        }
+    }
+    a.degenerate_faces += area_eps_hits;
+    if let (Some(stats), Some(uvs)) = (uv.as_mut(), m.uv.as_ref()) {
+        stats.outside = uvs
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter(|c| c[0] < -1e-4 || c[0] > 1.0001 || c[1] < -1e-4 || c[1] > 1.0001)
+            .count();
+    }
+    a.uv = uv;
+
+    // Edges: boundary, non-manifold, wire, zero length. Shells via union-find.
+    let mut parent: Vec<u32> = (0..nv as u32).collect();
+    let mut used = vec![false; nv];
+    for e in 0..ne {
+        let (v0, v1) = (m.edges[e * 2] as usize, m.edges[e * 2 + 1] as usize);
+        if v0 >= nv || v1 >= nv {
+            continue;
+        }
+        used[v0] = true;
+        used[v1] = true;
+        match edge_faces[e] {
+            0 => a.wire_edges += 1,
+            1 => a.boundary_edges += 1,
+            2 => {}
+            _ => a.nonmanifold_edges += 1,
+        }
+        if len(sub(m.point(v0), m.point(v1))) < diag * 1e-9 {
+            a.zero_length_edges += 1;
+        }
+        let (r0, r1) = (find(&mut parent, v0 as u32), find(&mut parent, v1 as u32));
+        if r0 != r1 {
+            parent[r0 as usize] = r1;
+        }
+    }
+    a.loose_verts = used.iter().filter(|u| !**u).count();
+    a.shells = (0..nv)
+        .filter(|v| used[*v] && find(&mut parent, *v as u32) == *v as u32)
+        .count();
+
+    // Duplicates: snap positions to a fine grid and count shared cells.
+    let cell = diag * 1e-6;
+    let mut cells: HashMap<(i64, i64, i64), u32> = HashMap::with_capacity(nv);
+    for i in 0..nv {
+        let p = m.point(i);
+        *cells
+            .entry((
+                (p[0] / cell).round() as i64,
+                (p[1] / cell).round() as i64,
+                (p[2] / cell).round() as i64,
+            ))
+            .or_insert(0) += 1;
+    }
+    a.duplicate_verts = cells
+        .values()
+        .filter(|c| **c > 1)
+        .map(|c| *c as usize)
+        .sum();
+
+    a.closed = nf > 0 && a.boundary_edges == 0 && a.nonmanifold_edges == 0 && a.wire_edges == 0;
+    a
+}
+
+/// Columns for a node graph: sinks at depth 0, their inputs further left.
+/// links are (from, to) indices. Returns one depth per node; cycles are cut.
+pub fn layer_depths(nodes: usize, links: &[(usize, usize)]) -> Vec<usize> {
+    let mut depth = vec![0usize; nodes];
+    // Longest path to a sink by relaxation; nodes bounds the iterations.
+    for _ in 0..nodes {
+        let mut changed = false;
+        for (from, to) in links {
+            if *from < nodes
+                && *to < nodes
+                && from != to
+                && depth[*from] < depth[*to] + 1
+                && depth[*to] + 1 < nodes
+            {
+                depth[*from] = depth[*to] + 1;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    depth
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Unit cube with outward-facing quads, built the way Blender stores it.
+    fn cube() -> MeshData {
+        let co = vec![
+            0., 0., 0., 1., 0., 0., 1., 1., 0., 0., 1., 0., 0., 0., 1., 1., 0., 1., 1., 1., 1., 0.,
+            1., 1.,
+        ];
+        let faces: Vec<[i32; 4]> = vec![
+            [0, 3, 2, 1],
+            [4, 5, 6, 7],
+            [0, 1, 5, 4],
+            [1, 2, 6, 5],
+            [2, 3, 7, 6],
+            [3, 0, 4, 7],
+        ];
+        build(co, &faces.iter().map(|f| f.to_vec()).collect::<Vec<_>>())
+    }
+
+    fn build(co: Vec<f32>, faces: &[Vec<i32>]) -> MeshData {
+        let mut edges: Vec<i32> = Vec::new();
+        let mut index: HashMap<(i32, i32), i32> = HashMap::new();
+        let (mut loop_verts, mut loop_edges, mut loop_start) = (Vec::new(), Vec::new(), Vec::new());
+        for f in faces {
+            loop_start.push(loop_verts.len() as i32);
+            for (i, v) in f.iter().enumerate() {
+                let w = f[(i + 1) % f.len()];
+                let key = (*v.min(&w), *v.max(&w));
+                let e = *index.entry(key).or_insert_with(|| {
+                    edges.extend([key.0, key.1]);
+                    (edges.len() / 2 - 1) as i32
+                });
+                loop_verts.push(*v);
+                loop_edges.push(e);
+            }
+        }
+        MeshData {
+            co,
+            edges,
+            loop_verts,
+            loop_edges,
+            loop_start,
+            uv: None,
+        }
+    }
+
+    #[test]
+    fn closed_cube() {
+        let a = analyze(&cube());
+        assert_eq!(
+            (a.verts, a.edges, a.faces, a.tris, a.quads),
+            (8, 12, 6, 12, 6)
+        );
+        assert!(a.watertight());
+        assert_eq!(
+            (
+                a.boundary_edges,
+                a.nonmanifold_edges,
+                a.flipped_edges,
+                a.shells
+            ),
+            (0, 0, 0, 1)
+        );
+        assert!((a.volume - 1.0).abs() < 1e-9, "volume {}", a.volume);
+        assert!((a.area - 6.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn open_cube_has_boundary() {
+        let mut m = cube();
+        // Drop the last face.
+        let start = m.loop_start.pop().unwrap() as usize;
+        m.loop_verts.truncate(start);
+        m.loop_edges.truncate(start);
+        let a = analyze(&m);
+        assert_eq!(a.boundary_edges, 4);
+        assert!(!a.closed);
+    }
+
+    #[test]
+    fn flipped_face_is_detected() {
+        let co = cube().co;
+        let mut faces: Vec<Vec<i32>> = vec![
+            vec![0, 3, 2, 1],
+            vec![4, 5, 6, 7],
+            vec![0, 1, 5, 4],
+            vec![1, 2, 6, 5],
+            vec![2, 3, 7, 6],
+            vec![3, 0, 4, 7],
+        ];
+        faces[1].reverse();
+        let a = analyze(&build(co, &faces));
+        assert_eq!(a.flipped_edges, 4);
+        assert!(a.closed && !a.watertight());
+    }
+
+    #[test]
+    fn inside_out_cube_has_negative_volume() {
+        let co = cube().co;
+        let faces: Vec<Vec<i32>> = vec![
+            vec![0, 3, 2, 1],
+            vec![4, 5, 6, 7],
+            vec![0, 1, 5, 4],
+            vec![1, 2, 6, 5],
+            vec![2, 3, 7, 6],
+            vec![3, 0, 4, 7],
+        ]
+        .into_iter()
+        .map(|mut f: Vec<i32>| {
+            f.reverse();
+            f
+        })
+        .collect();
+        let a = analyze(&build(co, &faces));
+        assert!(a.watertight());
+        assert!((a.volume + 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn nonmanifold_duplicates_and_loose() {
+        // Three triangles sharing one edge, plus a duplicate and a loose vertex.
+        let co = vec![
+            0., 0., 0., 1., 0., 0., 0., 1., 0., 0., -1., 0., 0., 0., 1., 0., 0., 1., 5., 5., 5.,
+        ];
+        let m = build(co, &[vec![0, 1, 2], vec![1, 0, 3], vec![0, 1, 4]]);
+        let a = analyze(&m);
+        assert_eq!(a.nonmanifold_edges, 1);
+        assert_eq!(a.duplicate_verts, 2);
+        assert_eq!(a.loose_verts, 2);
+        assert_eq!(a.shells, 1);
+    }
+
+    #[test]
+    fn two_shells_and_degenerate() {
+        let co = vec![
+            0., 0., 0., 1., 0., 0., 0., 1., 0., 5., 0., 0., 6., 0., 0., 7., 0., 0.,
+        ];
+        let a = analyze(&build(co, &[vec![0, 1, 2], vec![3, 4, 5]]));
+        assert_eq!(a.shells, 2);
+        assert_eq!(a.degenerate_faces, 1);
+    }
+
+    #[test]
+    fn uv_stats() {
+        let mut m = build(vec![0., 0., 0., 1., 0., 0., 0., 1., 0.], &[vec![0, 1, 2]]);
+        m.uv = Some(vec![0., 0., 1.5, 0., 0., 1.]);
+        assert_eq!(
+            analyze(&m).uv,
+            Some(UvStats {
+                outside: 1,
+                collapsed_faces: 0
+            })
+        );
+        m.uv = Some(vec![0.2, 0.2, 0.2, 0.2, 0.2, 0.2]);
+        assert_eq!(
+            analyze(&m).uv,
+            Some(UvStats {
+                outside: 0,
+                collapsed_faces: 1
+            })
+        );
+    }
+
+    #[test]
+    fn layers() {
+        // 0 -> 1 -> 3, 2 -> 3
+        assert_eq!(layer_depths(4, &[(0, 1), (1, 3), (2, 3)]), vec![2, 1, 1, 0]);
+        // A cycle must not loop forever.
+        assert!(layer_depths(2, &[(0, 1), (1, 0)]).iter().all(|d| *d < 2));
+    }
+}

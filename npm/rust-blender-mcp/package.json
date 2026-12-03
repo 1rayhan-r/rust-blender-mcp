@@ -1,0 +1,45 @@
+{
+  "name": "@el4cteo/rust-blender-mcp",
+  "version": "0.2.0",
+  "description": "MCP server for Blender in Rust: 26 typed tools over a native bridge loaded inside Blender.",
+  "keywords": [
+    "blender",
+    "mcp",
+    "model-context-protocol",
+    "3d",
+    "ai-agents",
+    "claude",
+    "claude-code",
+    "rust",
+    "modeling",
+    "rendering"
+  ],
+  "homepage": "https://github.com/EL4CTEO/rust-blender-mcp#readme",
+  "bugs": "https://github.com/EL4CTEO/rust-blender-mcp/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/EL4CTEO/rust-blender-mcp.git"
+  },
+  "license": "Apache-2.0",
+  "bin": {
+    "rust-blender-mcp": "bin/rust-blender-mcp.js"
+  },
+  "files": [
+    "bin",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "optionalDependencies": {
+    "@el4cteo/rust-blender-mcp-win32-x64": "0.2.0",
+    "@el4cteo/rust-blender-mcp-linux-x64": "0.2.0",
+    "@el4cteo/rust-blender-mcp-linux-arm64": "0.2.0",
+    "@el4cteo/rust-blender-mcp-darwin-arm64": "0.2.0",
+    "@el4cteo/rust-blender-mcp-darwin-x64": "0.2.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

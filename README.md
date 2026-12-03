@@ -1,0 +1,61 @@
+<p align="center"><img src="https://raw.githubusercontent.com/EL4CTEO/rust-blender-mcp/main/docs/logo.png" width="140" alt="rust-blender-mcp"></p>
+
+# rust-blender-mcp
+
+[![ci](https://github.com/EL4CTEO/rust-blender-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/EL4CTEO/rust-blender-mcp/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/rust-blender-mcp.svg)](https://crates.io/crates/rust-blender-mcp)
+[![npm](https://img.shields.io/npm/v/@el4cteo/rust-blender-mcp.svg)](https://www.npmjs.com/package/@el4cteo/rust-blender-mcp)
+
+An MCP server that lets Claude and other AI agents drive Blender. Written in Rust: the server talks to a native module loaded inside Blender over a local socket, so a call takes a few milliseconds.
+
+- **26 typed tools** for modelling, materials, UVs, baking, animation, rendering and export, so the model rarely has to write Python.
+- **Every change is a transaction**: one undo step, a diff of the scene in the reply, and a rollback if it fails.
+- **It can see**: one image with labelled angles, the camera, the viewport, wireframe, or a texture.
+- **Safe by default**: Python runs under a guarded policy, or not at all with `--exec off`.
+- Windows, Linux and macOS. Blender 4.2 or newer.
+
+## Install
+
+```sh
+npm install -g @el4cteo/rust-blender-mcp   # or: cargo install rust-blender-mcp
+rust-blender-mcp install                   # adds the extension to Blender
+claude mcp add --scope user blender -- rust-blender-mcp
+```
+
+Any other client: `{"mcpServers": {"blender": {"command": "rust-blender-mcp"}}}`.
+
+Open Blender and ask for something. `rust-blender-mcp doctor` checks the whole chain.
+
+## Tools
+
+| | |
+|---|---|
+| See | `scene` `inspect` `look` `measure` `check` `docs` |
+| Build | `object` `modifier` `mesh_edit` `mesh_get` `mesh_set` `set` |
+| Shade | `material` `nodes` `uv` `bake` `assets` (Poly Haven) |
+| Animate and render | `animate` `stage` `render` |
+| Files | `export` `import` `file` `undo` `session` |
+| Anything else | `exec` (Python, as a transaction) |
+
+Also four prompts (`game_asset`, `product_render`, `print_ready`, `review_scene`) and three resources (`blender://scene`, `blender://file`, `blender://instances`).
+
+## Options
+
+| Flag | Env | |
+|---|---|---|
+| `--exec off\|guarded\|full` | `BMCP_EXEC` | What scripts may do (default `guarded`) |
+| `--read-only` | `BMCP_READ_ONLY` | Refuse anything that changes the scene or writes files |
+| `--blender <path>` | `BLENDER_PATH` | Blender executable to use |
+| `--pid <n>` | | Talk only to this Blender process |
+
+## Build
+
+```sh
+cargo build --release
+cargo test
+cargo test --release -p rust-blender-mcp --test e2e -- --ignored   # needs Blender
+```
+
+## License
+
+Apache-2.0. Not affiliated with the Blender Foundation; Blender is a trademark of the Blender Foundation.

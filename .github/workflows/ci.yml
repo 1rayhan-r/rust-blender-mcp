@@ -1,0 +1,51 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  BLENDER: "5.3.0"
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo build --release --workspace
+
+      # The end-to-end test drives a real headless Blender. Windows runners
+      # have no OpenGL driver for it, so that one runs on Linux and macOS.
+      - name: Blender (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libxi6 libxxf86vm1 libxfixes3 libxrender1 libxkbcommon0 libsm6 libice6 libgl1 libegl1 libgl1-mesa-dri
+          curl -sSL "https://download.blender.org/release/Blender${BLENDER%.*}/blender-$BLENDER-linux-x64.tar.xz" | tar xJ -C "$RUNNER_TEMP"
+          echo "BLENDER_PATH=$RUNNER_TEMP/blender-$BLENDER-linux-x64/blender" >> "$GITHUB_ENV"
+      - name: Blender (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          curl -sSL -o "$RUNNER_TEMP/blender.dmg" "https://download.blender.org/release/Blender${BLENDER%.*}/blender-$BLENDER-macos-arm64.dmg"
+          hdiutil attach -quiet -nobrowse -mountpoint "$RUNNER_TEMP/dmg" "$RUNNER_TEMP/blender.dmg"
+          cp -R "$RUNNER_TEMP/dmg/Blender.app" "$RUNNER_TEMP/Blender.app"
+          hdiutil detach -quiet "$RUNNER_TEMP/dmg"
+          echo "BLENDER_PATH=$RUNNER_TEMP/Blender.app/Contents/MacOS/Blender" >> "$GITHUB_ENV"
+      - name: end to end
+        if: runner.os != 'Windows'
+        run: cargo test --release -p rust-blender-mcp --test e2e -- --ignored --nocapture

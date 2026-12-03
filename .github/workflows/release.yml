@@ -1,0 +1,65 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, plat: linux-x64, exe: rust-blender-mcp, lib: libbmcp_bridge.so, mod: so }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, plat: linux-arm64, exe: rust-blender-mcp, lib: libbmcp_bridge.so, mod: so }
+          - { os: macos-latest, target: aarch64-apple-darwin, plat: macos-arm64, exe: rust-blender-mcp, lib: libbmcp_bridge.dylib, mod: so }
+          - { os: macos-latest, target: x86_64-apple-darwin, plat: macos-x64, exe: rust-blender-mcp, lib: libbmcp_bridge.dylib, mod: so }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, plat: windows-x64, exe: rust-blender-mcp.exe, lib: bmcp_bridge.dll, mod: pyd }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --release --target ${{ matrix.target }} -p rust-blender-mcp -p bmcp-bridge
+      - name: package
+        run: |
+          out=target/${{ matrix.target }}/release
+          name=rust-blender-mcp-${{ matrix.target }}
+          mkdir "$name" bin assets
+          cp "$out/${{ matrix.exe }}" "$out/${{ matrix.lib }}" bin/
+          cp "$out/${{ matrix.exe }}" "$out/${{ matrix.lib }}" README.md LICENSE "$name/"
+          cp "$out/${{ matrix.lib }}" "assets/bmcp_bridge-${{ matrix.plat }}.${{ matrix.mod }}"
+          if [ "${{ runner.os }}" = "Windows" ]; then 7z a "assets/$name.zip" "$name" >/dev/null; else tar czf "assets/$name.tar.gz" "$name"; fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: assets-${{ matrix.target }}
+          path: assets/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bin-${{ matrix.target }}
+          path: bin/
+
+  github:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: assets-*
+          path: assets
+          merge-multiple: true
+      - name: notes from CHANGELOG.md
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="## $version" '$0==v{on=1;next} /^## /{on=0} on' CHANGELOG.md > notes.md
+      - uses: softprops/action-gh-release@v3
+        with:
+          body_path: notes.md
+          files: assets/*

@@ -1,0 +1,16 @@
+schema_version = "1.0.0"
+
+id = "rust_blender_mcp"
+version = "0.1.0"
+name = "Blender MCP (Rust)"
+tagline = "Lets MCP clients such as Claude drive Blender through a local pipe"
+maintainer = "EL4CTEO"
+type = "add-on"
+website = "https://github.com/EL4CTEO/rust-blender-mcp"
+tags = ["Pipeline", "Development"]
+blender_version_min = "4.2.0"
+license = ["SPDX:Apache-2.0"]
+platforms = ["PLATFORM"]
+
+[permissions]
+files = "Import and export files, save renders and checkpoints"

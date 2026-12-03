@@ -1,0 +1,34 @@
+[package]
+name = "rust-blender-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "MCP server for Blender in Rust: 26 typed tools over a native bridge loaded inside Blender"
+readme = "../../README.md"
+keywords = ["blender", "mcp", "3d", "ai", "claude"]
+categories = ["command-line-utilities", "graphics", "development-tools"]
+include = ["src/**", "extension/**", "tests/**", "Cargo.toml"]
+
+[[bin]]
+name = "rust-blender-mcp"
+path = "src/main.rs"
+
+[dependencies]
+bmcp-proto = { package = "rust-blender-mcp-proto", path = "../proto", version = "0.2.0", features = ["schema"] }
+rmcp = { version = "3.12", default-features = false, features = ["server", "macros", "transport-io", "base64"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "io-std", "fs"] }
+interprocess = { workspace = true, features = ["tokio"] }
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+schemars = "1"
+clap = { version = "4", features = ["derive", "env"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+base64 = "0.22"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+
+[dev-dependencies]
+serde_json.workspace = true

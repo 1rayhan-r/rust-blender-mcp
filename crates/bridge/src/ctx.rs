@@ -1,0 +1,95 @@
+//! UI context for code that runs from a timer, where bpy.context has no
+//! window or area and most operators would fail their poll.
+
+use crate::kwargs;
+use crate::px::{Obj, Px, bpy};
+use pyo3::prelude::*;
+
+pub struct Override<'py> {
+    cm: Option<Obj<'py>>,
+}
+
+/// Picks the largest 3D viewport of the first window and enters a
+/// temp_override on it. A no-op in background mode.
+pub fn enter(py: Python<'_>) -> PyResult<Override<'_>> {
+    let bpy = bpy(py)?;
+    let context = bpy.g("context")?;
+    let windows = context.path("window_manager.windows")?.each()?;
+    let Some(window) = windows.into_iter().next() else {
+        return Ok(Override { cm: None });
+    };
+    let screen = window.g("screen")?;
+    let mut best: Option<(i64, Obj<'_>)> = None;
+    for area in screen.g("areas")?.each()? {
+        if area.string("type")? == "VIEW_3D" {
+            let size = area.i("width")? * area.i("height")?;
+            if best.as_ref().is_none_or(|(s, _)| size > *s) {
+                best = Some((size, area));
+            }
+        }
+    }
+    let kw = kwargs!(py, "window" => &window, "screen" => &screen);
+    if let Some((_, area)) = best {
+        for region in area.g("regions")?.each()? {
+            if region.string("type")? == "WINDOW" {
+                kw.set_item("region", region)?;
+                break;
+            }
+        }
+        kw.set_item("area", area)?;
+    }
+    let cm = context.kw("temp_override", &kw)?;
+    cm.call_method0("__enter__")?;
+    Ok(Override { cm: Some(cm) })
+}
+
+impl Override<'_> {
+    pub fn exit(self) {
+        if let Some(cm) = self.cm {
+            let py = cm.py();
+            // The script may have closed the window or loaded another file.
+            let _ = cm.call_method1("__exit__", (py.None(), py.None(), py.None()));
+        }
+    }
+}
+
+static BASELINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A background Blender starts with an empty undo history, so there would be
+/// nothing to roll back to. Record the current state once, before the first
+/// change (and again after a file is loaded).
+pub fn ensure_baseline(py: Python<'_>) {
+    use std::sync::atomic::Ordering;
+    let background = bpy(py)
+        .and_then(|b| b.path("app.background")?.extract::<bool>())
+        .unwrap_or(false);
+    if background && !BASELINE.swap(true, Ordering::SeqCst) {
+        undo_push(py, "MCP baseline");
+    }
+}
+
+pub fn reset_baseline() {
+    BASELINE.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Adds an undo step for everything done since the previous one.
+pub fn undo_push(py: Python<'_>, message: &str) -> bool {
+    let run = || -> PyResult<()> {
+        let kw = kwargs!(py, "message" => message);
+        bpy(py)?.path("ops.ed.undo_push")?.call((), Some(&kw))?;
+        Ok(())
+    };
+    run().is_ok()
+}
+
+/// Discards uncommitted changes by snapshotting them and stepping back.
+pub fn rollback(py: Python<'_>) -> bool {
+    if !undo_push(py, "MCP failed step") {
+        return false;
+    }
+    let run = || -> PyResult<()> {
+        bpy(py)?.path("ops.ed.undo")?.call0()?;
+        Ok(())
+    };
+    run().is_ok()
+}

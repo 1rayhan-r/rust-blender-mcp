@@ -1,0 +1,223 @@
+//! Local-socket listener. Reader threads never touch Python: they only push
+//! jobs on a queue that the main thread drains.
+
+use bmcp_proto::{
+    BridgeMsg, ClientMsg, ExecPolicy, Hello, HelloAck, Op, PROTO_VERSION, read_frame, socket_name,
+    write_frame,
+};
+use crossbeam_channel::{Receiver, Sender};
+use interprocess::local_socket::{ListenerOptions, Stream, prelude::*};
+use std::collections::HashSet;
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+pub struct Conn {
+    pub id: u64,
+    stream: Arc<Stream>,
+    write: Mutex<()>,
+    pub policy: ExecPolicy,
+    pub read_only: bool,
+    alive: AtomicBool,
+}
+
+impl Conn {
+    pub fn send(&self, msg: &BridgeMsg) {
+        if !self.alive.load(Ordering::Relaxed) {
+            return;
+        }
+        let _guard = self.write.lock().unwrap_or_else(|p| p.into_inner());
+        if write_frame(&mut &*self.stream, msg).is_err() {
+            self.alive.store(false, Ordering::Relaxed);
+        }
+    }
+
+    pub fn progress(&self, id: u64, fraction: f32, message: impl Into<String>) {
+        self.send(&BridgeMsg::Progress {
+            id,
+            fraction,
+            message: message.into(),
+        });
+    }
+}
+
+pub struct Job {
+    pub id: u64,
+    pub op: Op,
+    pub conn: Arc<Conn>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct JobKey {
+    pub conn: u64,
+    pub id: u64,
+}
+
+pub struct Shared {
+    pub token: String,
+    pub pipe: String,
+    pub blender_version: String,
+    pub headless: bool,
+    pub queue: Sender<Job>,
+    pub shutdown: AtomicBool,
+    pub connections: AtomicUsize,
+    pub ever_connected: AtomicBool,
+    pub last_disconnect: Mutex<Option<Instant>>,
+    /// Jobs cancelled while still queued.
+    pub cancelled: Mutex<HashSet<JobKey>>,
+    /// Job currently executing on the main thread.
+    pub running: Mutex<Option<JobKey>>,
+    /// True once the running job was asked to stop; native loops poll it.
+    pub cancel: AtomicBool,
+    /// Set by a reader thread to ask the main thread to interrupt itself.
+    pub interrupt: Box<dyn Fn() + Send + Sync>,
+    next_conn: AtomicU64,
+}
+
+pub fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    getrandom::fill(&mut buf).expect("os rng");
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+pub struct Started {
+    pub shared: Arc<Shared>,
+    pub rx: Receiver<Job>,
+}
+
+pub fn start(
+    blender_version: String,
+    headless: bool,
+    interrupt: Box<dyn Fn() + Send + Sync>,
+) -> io::Result<Started> {
+    let pipe = format!("bmcp-{}-{}", std::process::id(), random_hex(6));
+    let listener = ListenerOptions::new()
+        .name(socket_name(&pipe)?)
+        .create_sync()?;
+    let (queue, rx) = crossbeam_channel::unbounded();
+    let shared = Arc::new(Shared {
+        token: random_hex(32),
+        pipe,
+        blender_version,
+        headless,
+        queue,
+        shutdown: AtomicBool::new(false),
+        connections: AtomicUsize::new(0),
+        ever_connected: AtomicBool::new(false),
+        last_disconnect: Mutex::new(None),
+        cancelled: Mutex::new(HashSet::new()),
+        running: Mutex::new(None),
+        cancel: AtomicBool::new(false),
+        interrupt,
+        next_conn: AtomicU64::new(1),
+    });
+    let sh = shared.clone();
+    std::thread::Builder::new()
+        .name("bmcp-accept".into())
+        .spawn(move || {
+            for incoming in listener.incoming() {
+                if sh.shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(stream) = incoming else { continue };
+                let sh = sh.clone();
+                let _ = std::thread::Builder::new()
+                    .name("bmcp-conn".into())
+                    .spawn(move || {
+                        if let Err(e) = serve(stream, sh) {
+                            eprintln!("rust-blender-mcp bridge: connection error: {e}");
+                        }
+                    });
+            }
+        })?;
+    Ok(Started { shared, rx })
+}
+
+/// Unblocks the accept loop after the shutdown flag is set.
+pub fn poke(shared: &Shared) {
+    if let Ok(name) = socket_name(&shared.pipe) {
+        let _ = Stream::connect(name);
+    }
+}
+
+fn serve(stream: Stream, sh: Arc<Shared>) -> Result<(), bmcp_proto::ProtoError> {
+    let hello: Hello = read_frame(&mut &stream)?;
+    let error = if hello.proto != PROTO_VERSION {
+        Some(format!(
+            "protocol mismatch: bridge speaks v{PROTO_VERSION}, client v{}; reinstall the extension",
+            hello.proto
+        ))
+    } else if !constant_time_eq(hello.token.as_bytes(), sh.token.as_bytes()) {
+        Some("bad token".to_string())
+    } else {
+        None
+    };
+    let ok = error.is_none();
+    write_frame(
+        &mut &stream,
+        &HelloAck {
+            ok,
+            error,
+            blender_version: sh.blender_version.clone(),
+            bridge_version: env!("CARGO_PKG_VERSION").into(),
+            headless: sh.headless,
+            pid: std::process::id(),
+        },
+    )?;
+    if !ok {
+        return Ok(());
+    }
+    let stream = Arc::new(stream);
+    let mut rx = &*stream;
+    let conn = Arc::new(Conn {
+        id: sh.next_conn.fetch_add(1, Ordering::Relaxed),
+        stream: stream.clone(),
+        write: Mutex::new(()),
+        policy: hello.policy,
+        read_only: hello.read_only,
+        alive: AtomicBool::new(true),
+    });
+    sh.connections.fetch_add(1, Ordering::SeqCst);
+    sh.ever_connected.store(true, Ordering::SeqCst);
+
+    loop {
+        match read_frame::<_, ClientMsg>(&mut rx) {
+            Ok(ClientMsg::Request { id, op }) => {
+                if sh
+                    .queue
+                    .send(Job {
+                        id,
+                        op,
+                        conn: conn.clone(),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Ok(ClientMsg::Cancel { id }) => {
+                let key = JobKey { conn: conn.id, id };
+                let running = *sh.running.lock().unwrap_or_else(|p| p.into_inner());
+                if running == Some(key) {
+                    sh.cancel.store(true, Ordering::SeqCst);
+                    (sh.interrupt)();
+                } else {
+                    sh.cancelled
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(key);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    conn.alive.store(false, Ordering::Relaxed);
+    sh.connections.fetch_sub(1, Ordering::SeqCst);
+    *sh.last_disconnect.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+    Ok(())
+}
