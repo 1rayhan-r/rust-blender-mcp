@@ -16,6 +16,12 @@
 - **Safe by default**: Python runs under a guarded policy, or not at all with `--exec off`.
 - Windows, Linux and macOS. Blender 4.2 or newer.
 
+## Speed
+
+<p align="center"><img src="https://raw.githubusercontent.com/EL4CTEO/rust-blender-mcp/main/docs/speed.gif" width="760" alt="Startup 15 ms against 994 ms, a call 6.7 ms against 54 ms, a viewport screenshot 61 ms against 425 ms"></p>
+
+Measured against [mcp-for-blender](https://github.com/ahujasid/mcp-for-blender) 2.4.1 with both servers on the same Blender 5.3 (Windows 11). Reproduce it with [`docs/bench.mjs`](docs/bench.mjs).
+
 ## Install
 
 ```sh
