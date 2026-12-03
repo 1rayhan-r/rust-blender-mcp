@@ -1,12 +1,14 @@
-<p align="center"><img src="https://raw.githubusercontent.com/EL4CTEO/rust-blender-mcp/main/docs/logo.png" width="140" alt="rust-blender-mcp"></p>
-
-# rust-blender-mcp
-
-[![ci](https://github.com/EL4CTEO/rust-blender-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/EL4CTEO/rust-blender-mcp/actions/workflows/ci.yml)
-[![crates.io](https://img.shields.io/crates/v/rust-blender-mcp.svg)](https://crates.io/crates/rust-blender-mcp)
-[![npm](https://img.shields.io/npm/v/@el4cteo/rust-blender-mcp.svg)](https://www.npmjs.com/package/@el4cteo/rust-blender-mcp)
-
-An MCP server that lets Claude and other AI agents drive Blender. Written in Rust: the server talks to a native module loaded inside Blender over a local socket, so a call takes a few milliseconds.
+<p align="center"><img src="https://raw.githubusercontent.com/EL4CTEO/rust-blender-mcp/main/docs/logo.png" width="150" alt=""></p>
+<h1 align="center">rust-blender-mcp</h1>
+<p align="center"><b>Let AI agents drive Blender.</b><br>An MCP server in Rust with a native bridge inside Blender: a call takes a few milliseconds.</p>
+<p align="center">
+  <a href="https://github.com/EL4CTEO/rust-blender-mcp/actions/workflows/ci.yml"><img src="https://github.com/EL4CTEO/rust-blender-mcp/actions/workflows/ci.yml/badge.svg" alt="ci"></a>
+  <a href="https://crates.io/crates/rust-blender-mcp"><img src="https://img.shields.io/crates/v/rust-blender-mcp?color=ce412b" alt="crates.io"></a>
+  <a href="https://www.npmjs.com/package/@el4cteo/rust-blender-mcp"><img src="https://img.shields.io/npm/v/%40el4cteo%2Frust-blender-mcp?color=ce412b" alt="npm"></a>
+  <img src="https://img.shields.io/badge/Blender-4.2%2B-265787" alt="Blender 4.2+">
+  <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache-2.0">
+</p>
+<p align="center"><img src="https://raw.githubusercontent.com/EL4CTEO/rust-blender-mcp/main/docs/demo.jpg" width="720" alt="A scene built through the tools"><br><sub>Modelled, shaded, lit and rendered through tool calls.</sub></p>
 
 - **26 typed tools** for modelling, materials, UVs, baking, animation, rendering and export, so the model rarely has to write Python.
 - **Every change is a transaction**: one undo step, a diff of the scene in the reply, and a rollback if it fails.
