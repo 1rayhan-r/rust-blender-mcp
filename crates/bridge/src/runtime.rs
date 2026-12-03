@@ -173,7 +173,18 @@ pub fn run_job(py: Python<'_>, shared: &Shared, job: Job) {
             set_dirty(true);
         }
         set_running(py, shared, Some(key));
+        crate::prof::begin(job.queued.elapsed().as_secs_f64() * 1000.0);
         let outcome = catch_unwind(AssertUnwindSafe(|| ops::dispatch(py, &job)));
+        crate::prof::mark("rest");
+        let timing = crate::prof::finish();
+        let outcome = outcome.map(|r| {
+            r.map(|mut reply| {
+                if let Some(t) = timing {
+                    reply.text.push_str(&format!("\n{t}\n"));
+                }
+                reply
+            })
+        });
         set_running(py, shared, None);
         clear_interrupt(py);
         match outcome {
@@ -201,6 +212,14 @@ pub fn run_job(py: Python<'_>, shared: &Shared, job: Job) {
     py.detach(move || conn.send(&BridgeMsg::Done { id, result }));
 }
 
+/// How long a tick waits for the next request after finishing one. A client
+/// that works through a list of calls sends the next one well within this,
+/// and so skips Blender's event loop (about 5 ms when idle, a full redraw
+/// after a change) between calls.
+const LINGER: Duration = Duration::from_millis(3);
+/// Longest a tick keeps Blender's interface waiting before it lets it redraw.
+const TICK_BUDGET: Duration = Duration::from_millis(80);
+
 /// Timer body. Returns the delay until the next call.
 pub fn tick(py: Python<'_>) -> Option<f64> {
     let (shared, rx) = handles()?;
@@ -209,26 +228,27 @@ pub fn tick(py: Python<'_>) -> Option<f64> {
     }
     let start = Instant::now();
     let mut ran = false;
-    while let Ok(job) = rx.try_recv() {
+    let mut next = rx.try_recv().ok();
+    while let Some(job) = next.take() {
         run_job(py, &shared, job);
         ran = true;
-        if start.elapsed() > Duration::from_millis(12) {
+        if shared.shutdown.load(Ordering::SeqCst) || start.elapsed() > TICK_BUDGET {
             break;
         }
+        next = py.detach(|| rx.recv_timeout(LINGER)).ok();
     }
     let mut last = lock(&LAST_ACTIVITY);
     if ran {
         *last = Some(Instant::now());
         return Some(0.0);
     }
-    // Poll fast right after activity, then back off so an idle Blender stays idle.
+    // Checking the queue costs microseconds, so stay responsive for as long
+    // as a session plausibly lasts and only then let an idle Blender rest.
     let idle = last.map(|t| t.elapsed()).unwrap_or(Duration::MAX);
-    Some(if idle < Duration::from_secs(2) {
-        0.001
-    } else if idle < Duration::from_secs(30) {
-        0.02
+    Some(if idle < Duration::from_secs(600) {
+        0.0
     } else {
-        0.1
+        0.05
     })
 }
 

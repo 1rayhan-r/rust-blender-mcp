@@ -43,6 +43,8 @@ impl Conn {
 }
 
 pub struct Job {
+    /// When the request came off the socket.
+    pub queued: Instant,
     pub id: u64,
     pub op: Op,
     pub conn: Arc<Conn>,
@@ -191,6 +193,7 @@ fn serve(stream: Stream, sh: Arc<Shared>) -> Result<(), bmcp_proto::ProtoError> 
                 if sh
                     .queue
                     .send(Job {
+                        queued: Instant::now(),
                         id,
                         op,
                         conn: conn.clone(),

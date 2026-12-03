@@ -24,7 +24,7 @@ pub mod uv;
 use crate::error::{OpErr, OpResult};
 use crate::px::{Px, bpy};
 use crate::transport::Job;
-use crate::{ctx, snapshot};
+use crate::{ctx, prof, snapshot};
 use bmcp_proto::{Op, Reply};
 use pyo3::prelude::*;
 
@@ -32,13 +32,18 @@ use pyo3::prelude::*;
 /// fails, and appends what changed to the reply.
 fn transaction(py: Python<'_>, label: &str, f: impl FnOnce() -> OpResult) -> OpResult {
     let before = snapshot::take(py)?;
+    prof::mark("snapshot");
     let ov = ctx::enter(py)?;
     ctx::ensure_baseline(py);
+    prof::mark("context");
     let result = f();
+    prof::mark("op");
     let outcome = match result {
         Ok(reply) => {
             let _ = bpy(py).and_then(|b| b.path("context.view_layer")?.call_method0("update"));
+            prof::mark("update");
             ctx::undo_push(py, &format!("MCP: {label}"));
+            prof::mark("undo_push");
             Ok(reply)
         }
         Err(e) => {
@@ -54,7 +59,9 @@ fn transaction(py: Python<'_>, label: &str, f: impl FnOnce() -> OpResult) -> OpR
     };
     ov.exit();
     let mut reply = outcome?;
-    if let Some(d) = snapshot::diff(&before, &snapshot::take(py)?) {
+    let after = snapshot::take(py)?;
+    prof::mark("snapshot2");
+    if let Some(d) = snapshot::diff(&before, &after) {
         reply.text.push_str(&format!("\nchanges:\n{d}\n"));
     }
     Ok(reply)

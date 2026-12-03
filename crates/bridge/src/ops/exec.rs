@@ -147,12 +147,15 @@ pub fn run(py: Python<'_>, job: &Job, a: &ExecArgs) -> OpResult {
     let lines = a.code.split_inclusive('\n').collect::<Vec<_>>();
     linecache.set_item(&filename, (a.code.len(), py.None(), lines, &filename))?;
 
+    crate::prof::mark("parse");
     let before = if a.read_only {
         None
     } else {
         Some(snapshot::take(py)?)
     };
+    crate::prof::mark("snapshot");
     let ns = namespace(py, policy)?;
+    crate::prof::mark("namespace");
     let ov = ctx::enter(py)?;
     if !a.read_only {
         ctx::ensure_baseline(py);
@@ -174,6 +177,7 @@ pub fn run(py: Python<'_>, job: &Job, a: &ExecArgs) -> OpResult {
     })();
     drop(watchdog);
     runtime::clear_interrupt(py);
+    crate::prof::mark("run");
 
     let label = a.label.as_deref().unwrap_or("script");
     let mut rolled_back = false;
@@ -181,7 +185,9 @@ pub fn run(py: Python<'_>, job: &Job, a: &ExecArgs) -> OpResult {
         match &outcome {
             Ok(_) => {
                 let _ = bpy(py).and_then(|b| b.path("context.view_layer")?.call_method0("update"));
+                crate::prof::mark("update");
                 ctx::undo_push(py, &format!("MCP: {label}"));
+                crate::prof::mark("undo_push");
             }
             Err(_) => rolled_back = ctx::rollback(py),
         }
@@ -203,6 +209,7 @@ pub fn run(py: Python<'_>, job: &Job, a: &ExecArgs) -> OpResult {
             let mut text = clip(&text, max_output);
             if let Some(before) = before {
                 let after = snapshot::take(py)?;
+                crate::prof::mark("snapshot2");
                 match snapshot::diff(&before, &after) {
                     Some(d) => text.push_str(&format!("changes:\n{d}\n")),
                     None => text.push_str("changes: none detected\n"),

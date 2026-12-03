@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.1
+
+Faster, measured with `docs/bench.mjs`.
+
+- A call no longer waits for Blender's event loop between requests: reading the scene went from 5.7 ms to 0.3 ms, a line of Python from 6.7 ms to 2.6 ms.
+- The bridge stays responsive for ten minutes after the last call instead of slowing down after two seconds.
+- `look` draws its solid, wireframe and x-ray views offscreen when Blender has a window: four views of a 250-object scene went from 2.0 s to 0.18 s. These views now follow viewport visibility.
+- Images leave Blender as JPEG and are passed through without re-encoding.
+- `look` targets accept globs.
+- `install` no longer refuses to run after a Blender that was killed; `launch` connects when the extension is already installed.
+- `BMCP_PROFILE=1` in Blender's environment adds a timing line to every reply.
+
 ## 0.2.0
 
 First public release.

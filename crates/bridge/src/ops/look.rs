@@ -286,13 +286,25 @@ fn shoot<'py>(
     let shading = scene.path("display.shading")?;
 
     saved.try_set(&image, "media_type", "IMAGE");
-    saved.set(&image, "file_format", "PNG")?;
+    // Stored images keep their alpha, so they go out as PNG. Views of the
+    // scene are opaque: JPEG is what the client receives anyway, and Blender
+    // writes it faster.
+    let as_png = a.view == LookView::Image;
+    saved.set(&image, "file_format", if as_png { "PNG" } else { "JPEG" })?;
     saved.try_set(&image, "color_mode", "RGB");
-    saved.try_set(&image, "compression", 15);
+    if as_png {
+        saved.try_set(&image, "compression", 15);
+    } else {
+        saved.try_set(&image, "quality", 92);
+    }
     saved.set(&render, "resolution_percentage", 100)?;
     saved.set(&render, "use_file_extension", true)?;
     saved.try_set(&render, "film_transparent", false);
     let viewport = a.view == LookView::Viewport;
+    // With a window, the solid previews are drawn by the viewport's own
+    // drawing code instead of a full render: the same picture, without
+    // starting the render pipeline for every view.
+    let offscreen = !viewport && !background && a.shading != Shading::Rendered;
     let mut note = String::new();
     if !viewport {
         match a.shading {
@@ -326,30 +338,33 @@ fn shoot<'py>(
         SERIAL.fetch_add(1, Ordering::Relaxed)
     ));
     let stem_s = stem.to_string_lossy().replace('\\', "/");
-    let png = std::path::PathBuf::from(format!("{stem_s}.png"));
     saved.set(&render, "filepath", &stem_s)?;
 
     if a.view == LookView::Image {
+        let png = std::path::PathBuf::from(format!("{stem_s}.png"));
         return show_images(py, a, scene, saved, &png);
     }
+    let shot = std::path::PathBuf::from(format!("{stem_s}.jpg"));
 
     let mut blobs = Vec::new();
     let mut capture = |label: &str| -> Result<(), crate::error::OpErr> {
-        if viewport {
+        if viewport || offscreen {
             bpy.path("ops.render.opengl")?.call(
                 (),
-                Some(&kwargs!(py, "write_still" => true, "view_context" => true)),
+                Some(&kwargs!(py, "write_still" => true, "view_context" => viewport)),
             )?;
         } else {
             bpy.path("ops.render.render")?
                 .call((), Some(&kwargs!(py, "write_still" => true)))?;
         }
-        let bytes = std::fs::read(&png)
+        crate::prof::mark("draw+write");
+        let bytes = std::fs::read(&shot)
             .map_err(|e| invalid(format!("Blender did not write the image ({e})")))?;
-        let _ = std::fs::remove_file(&png);
+        crate::prof::mark("read");
+        let _ = std::fs::remove_file(&shot);
         blobs.push(Blob {
             name: label.to_string(),
-            mime: "image/png".into(),
+            mime: "image/jpeg".into(),
             bytes,
         });
         Ok(())
@@ -396,6 +411,10 @@ fn shoot<'py>(
                         && !matches!(o.string("type")?.as_str(), "LIGHT" | "CAMERA")
                     {
                         saved.set(&o, "hide_render", true)?;
+                        // The offscreen drawing follows the viewport's flag.
+                        if offscreen {
+                            saved.set(&o, "hide_viewport", true)?;
+                        }
                     }
                 }
             }

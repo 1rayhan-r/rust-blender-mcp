@@ -76,6 +76,38 @@ fn run(blender: &Path, args: &[&str]) -> anyhow::Result<(bool, String)> {
     ))
 }
 
+/// False for the entry of a Blender that was killed and so never removed it;
+/// the entry is deleted too.
+fn still_running(info: &bmcp_proto::InstanceFile) -> bool {
+    let probe = info.clone();
+    let gone = std::thread::spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return false;
+        };
+        rt.block_on(async {
+            match crate::client::Client::connect(probe, bmcp_proto::ExecPolicy::Off, true).await {
+                Ok(_) => false,
+                Err(e) => e.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                    matches!(
+                        io.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    )
+                }),
+            }
+        })
+    })
+    .join()
+    .unwrap_or(false);
+    if gone {
+        let _ =
+            std::fs::remove_file(bmcp_proto::instances_dir().join(format!("{}.json", info.pid)));
+    }
+    !gone
+}
+
 pub fn install(blender: Option<&Path>, zip_only: Option<PathBuf>) -> anyhow::Result<()> {
     if let Some(dest) = zip_only {
         build_extension_zip(&dest)?;
@@ -88,7 +120,7 @@ pub fn install(blender: Option<&Path>, zip_only: Option<PathBuf>) -> anyhow::Res
     let blender = find_blender(blender)?;
     let loaded: Vec<u32> = discover()
         .iter()
-        .filter(|i| !i.headless)
+        .filter(|i| !i.headless && still_running(i))
         .map(|i| i.pid)
         .collect();
     if !loaded.is_empty() {

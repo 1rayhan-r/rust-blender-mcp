@@ -18,7 +18,7 @@
 
 ## Speed
 
-<p align="center"><img src="https://raw.githubusercontent.com/EL4CTEO/rust-blender-mcp/main/docs/speed.gif" width="760" alt="Startup 15 ms against 994 ms, a call 6.7 ms against 54 ms, a viewport screenshot 61 ms against 425 ms"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/EL4CTEO/rust-blender-mcp/main/docs/speed.gif" width="760" alt="Startup 15 ms against 1.0 s, a line of Python 2.6 ms against 53 ms, reading the scene 0.3 ms against 53 ms, a viewport screenshot 50 ms against 424 ms"></p>
 
 Measured against [mcp-for-blender](https://github.com/ahujasid/mcp-for-blender) 2.4.1 with both servers on the same Blender 5.3 (Windows 11). Reproduce it with [`docs/bench.mjs`](docs/bench.mjs).
 

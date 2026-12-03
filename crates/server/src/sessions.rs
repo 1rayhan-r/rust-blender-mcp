@@ -288,14 +288,20 @@ impl Sessions {
         let blender = find_blender(self.cfg.blender.as_deref())?;
         let dir = runtime_bridge_dir()?;
         let dir_literal = serde_json::to_string(&dir.to_string_lossy())?;
-        let entry = if headless {
-            "serve_forever()"
+        let expr = if headless {
+            // The extension does not serve in background mode: inject a bridge
+            // and block on it.
+            format!(
+                "import sys; [m.stop() for n, m in list(sys.modules.items()) if n.endswith('.{BRIDGE_MODULE}') and hasattr(m, 'stop')]; sys.__dict__.pop('_bmcp_bridge_pipe', None); sys.path.insert(0, {dir_literal}); import {BRIDGE_MODULE}; {BRIDGE_MODULE}.serve_forever()"
+            )
         } else {
-            "start()"
+            // With the extension installed its bridge is already serving, and
+            // replacing it would cut the connection made to it: inject one
+            // only when there is none.
+            format!(
+                "import sys; any(n.endswith('.{BRIDGE_MODULE}') for n in sys.modules) or (sys.path.insert(0, {dir_literal}), __import__('{BRIDGE_MODULE}').start())"
+            )
         };
-        let expr = format!(
-            "import sys; [m.stop() for n, m in list(sys.modules.items()) if n.endswith('.{BRIDGE_MODULE}') and hasattr(m, 'stop')]; sys.__dict__.pop('_bmcp_bridge_pipe', None); sys.path.insert(0, {dir_literal}); import {BRIDGE_MODULE}; {BRIDGE_MODULE}.{entry}"
-        );
         let mut cmd = tokio::process::Command::new(&blender);
         if headless {
             cmd.arg("--background");
@@ -329,7 +335,11 @@ impl Sessions {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
-        self.children.lock().unwrap().push(child);
+        // Headless instances are this server's to clean up; an interactive
+        // one is the user's and outlives it.
+        if headless {
+            self.children.lock().unwrap().push(child);
+        }
         let client = self.connect(info).await?;
         *self.active.lock().await = Some(client.clone());
         Ok(client)

@@ -8,6 +8,7 @@ mod error;
 mod guard;
 mod lookup;
 mod ops;
+mod prof;
 mod px;
 mod rna;
 mod runtime;

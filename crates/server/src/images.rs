@@ -157,6 +157,15 @@ pub fn contact_sheet(tiles: &[(String, Vec<u8>)], max_side: u32) -> anyhow::Resu
 
 /// Shrinks one image for preview. Returns JPEG bytes.
 pub fn preview(bytes: &[u8], max_side: u32) -> anyhow::Result<Vec<u8>> {
+    // A JPEG that already fits goes out as it is.
+    if image::guess_format(bytes).ok() == Some(image::ImageFormat::Jpeg)
+        && let Ok((w, h)) =
+            image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg)
+                .into_dimensions()
+        && w.max(h) <= max_side
+    {
+        return Ok(bytes.to_vec());
+    }
     let img = flatten(image::load_from_memory(bytes).context("decoding the image")?);
     to_jpeg(&fit(img, max_side), 88)
 }
@@ -196,6 +205,12 @@ mod tests {
         .unwrap();
         let decoded = image::load_from_memory(&sheet).unwrap();
         assert!(decoded.width() > 80 && decoded.height() > 30);
+        let jpeg = preview(&tile, 64).unwrap();
+        assert_eq!(
+            preview(&jpeg, 64).unwrap(),
+            jpeg,
+            "a fitting JPEG passes through"
+        );
         let small = preview(&tile, 20).unwrap();
         let decoded = image::load_from_memory(&small).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (20, 15));
