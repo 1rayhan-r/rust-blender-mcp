@@ -15,6 +15,7 @@
   <img src="https://img.shields.io/badge/Blender-4.2%2B-265787" alt="Blender 4.2+">
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache-2.0">
 </p>
+
 - **26 typed tools** for modelling, materials, UVs, baking, animation, rendering and export, so the model rarely has to write Python.
 - **Every change is a transaction**: one undo step, a diff of the scene in the reply, and a rollback if it fails.
 - **It can see**: one image with labelled angles, the camera, the viewport, wireframe, or a texture.
