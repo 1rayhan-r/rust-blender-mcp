@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 struct Mcp {
     child: Child,
@@ -197,6 +197,26 @@ fn full_workflow() {
     );
     let clean = mcp.ok("file", json!({}));
     assert!(clean.text.contains("unsaved changes: no"), "{}", clean.text);
+
+    // Cancelling the MCP request also interrupts the work in Blender.
+    let id = mcp.next;
+    mcp.next += 1;
+    mcp.send(&json!({
+        "jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": {"name": "exec", "arguments": {
+            "code": "while True: pass", "timeout_s": 30, "read_only": true
+        }}
+    }));
+    std::thread::sleep(Duration::from_millis(300));
+    let cancelled = Instant::now();
+    mcp.send(&json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}
+    }));
+    mcp.ok("scene", json!({}));
+    assert!(
+        cancelled.elapsed() < Duration::from_secs(10),
+        "the request kept Blender busy after cancellation"
+    );
 
     // Geometry in, as one transaction with a diff.
     let made = mcp.ok(

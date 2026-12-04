@@ -11,12 +11,13 @@ use bmcp_proto::{
     MeshGetArgs, MeshSetArgs, ModifierArgs, NodesArgs, ObjectArgs, Op, RenderArgs, Reply,
     SceneArgs, SetArgs, StageArgs, UndoArgs, UvArgs,
 };
-use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
+use rmcp::handler::server::{router::tool::ToolRouter, tool::ToolCallContext, wrapper::Parameters};
 use rmcp::model::{
-    CallToolResult, ContentBlock, GetPromptRequestParams, GetPromptResult, Implementation,
-    ListPromptsResult, ListResourcesResult, PaginatedRequestParams, ProgressNotificationParam,
-    Prompt, PromptArgument, PromptMessage, ReadResourceRequestParams, ReadResourceResult,
-    RequestMetaObject, Resource, ResourceContents, Role, ServerCapabilities, ServerConfig,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetPromptRequestParams,
+    GetPromptResult, Implementation, ListPromptsResult, ListResourcesResult,
+    PaginatedRequestParams, ProgressNotificationParam, Prompt, PromptArgument, PromptMessage,
+    ReadResourceRequestParams, ReadResourceResult, RequestMetaObject, Resource, ResourceContents,
+    Role, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::RequestContext;
 use rmcp::{
@@ -691,6 +692,20 @@ impl ServerHandler for BlenderServer {
             env!("CARGO_PKG_VERSION"),
         ))
         .with_instructions(INSTRUCTIONS)
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let cancelled = context.ct.clone();
+        let call = ToolCallContext::new(self, request, context);
+        tokio::select! {
+            biased;
+            _ = cancelled.cancelled() => Ok(error_result("Request cancelled.").into()),
+            reply = self.tool_router.call(call) => reply,
+        }
     }
 
     async fn list_prompts(
