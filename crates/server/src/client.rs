@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 
 pub type Progress = mpsc::UnboundedSender<(f32, String)>;
 
@@ -30,7 +31,8 @@ pub enum CallError {
 
 pub struct Client {
     stream: Arc<Stream>,
-    write: tokio::sync::Mutex<()>,
+    write: Arc<tokio::sync::Mutex<()>>,
+    reader: JoinHandle<()>,
     pending: Arc<Mutex<HashMap<u64, Pending>>>,
     next: AtomicU64,
     closed: Arc<AtomicBool>,
@@ -40,10 +42,13 @@ pub struct Client {
 
 async fn send<T: Serialize>(stream: &Stream, msg: &T) -> anyhow::Result<()> {
     let buf = encode(msg)?;
-    let mut w = stream;
-    w.write_all(&buf).await?;
-    w.flush().await?;
+    write_frame(stream, &buf).await?;
     Ok(())
+}
+
+async fn write_frame(mut stream: &Stream, frame: &[u8]) -> std::io::Result<()> {
+    stream.write_all(frame).await?;
+    stream.flush().await
 }
 
 async fn recv<T: DeserializeOwned>(stream: &Stream) -> anyhow::Result<T> {
@@ -86,7 +91,7 @@ impl Client {
         let stream = Arc::new(stream);
         let pending: Arc<Mutex<HashMap<u64, Pending>>> = Arc::default();
         let closed = Arc::new(AtomicBool::new(false));
-        {
+        let reader = {
             let (stream, pending, closed) = (stream.clone(), pending.clone(), closed.clone());
             tokio::spawn(async move {
                 loop {
@@ -116,11 +121,12 @@ impl Client {
                 closed.store(true, Ordering::SeqCst);
                 // Dropping the senders wakes every waiter with a transport error.
                 pending.lock().unwrap().clear();
-            });
-        }
+            })
+        };
         Ok(Arc::new(Self {
             stream,
             write: Default::default(),
+            reader,
             pending,
             next: AtomicU64::new(1),
             closed,
@@ -133,9 +139,18 @@ impl Client {
         self.closed.load(Ordering::SeqCst)
     }
 
-    async fn write_msg(&self, msg: &ClientMsg) -> anyhow::Result<()> {
-        let _guard = self.write.lock().await;
-        send(&self.stream, msg).await
+    async fn write_frame(&self, frame: &[u8]) {
+        if !self.is_closed()
+            && !matches!(
+                tokio::time::timeout(Duration::from_secs(30), write_frame(&self.stream, frame))
+                    .await,
+                Ok(Ok(()))
+            )
+        {
+            self.closed.store(true, Ordering::SeqCst);
+            self.reader.abort();
+            self.pending.lock().unwrap().clear();
+        }
     }
 
     /// Sends one operation and waits for its result. Dropping the returned
@@ -145,28 +160,33 @@ impl Client {
         op: Op,
         progress: Option<Progress>,
     ) -> Result<Reply, CallError> {
-        if self.is_closed() {
-            return Err(CallError::Transport(
-                "connection to Blender is closed".into(),
-            ));
-        }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let frame = encode(&ClientMsg::Request { id, op }).map_err(|e| {
+            CallError::Failed(Failure::new(bmcp_proto::FailKind::Invalid, e.to_string()))
+        })?;
+        let write = self.write.clone().lock_owned().await;
         let (done, wait) = oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap()
-            .insert(id, Pending { done, progress });
+        {
+            let mut pending = self.pending.lock().unwrap();
+            if self.is_closed() {
+                return Err(CallError::Transport(
+                    "connection to Blender is closed".into(),
+                ));
+            }
+            pending.insert(id, Pending { done, progress });
+        }
+        // Once the first byte has been written, finish the frame even if
+        // the MCP caller cancels. Its Cancel frame follows under the same lock.
+        let client = self.clone();
+        tokio::spawn(async move {
+            let _write = write;
+            client.write_frame(&frame).await;
+        });
         let mut guard = CancelOnDrop {
             client: self.clone(),
             id,
             armed: true,
         };
-        if let Err(e) = self.write_msg(&ClientMsg::Request { id, op }).await {
-            guard.armed = false;
-            self.pending.lock().unwrap().remove(&id);
-            self.closed.store(true, Ordering::SeqCst);
-            return Err(CallError::Transport(e.to_string()));
-        }
         let result = wait.await;
         guard.armed = false;
         match result {
@@ -179,6 +199,12 @@ impl Client {
     }
 }
 
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
 struct CancelOnDrop {
     client: Arc<Client>,
     id: u64,
@@ -187,14 +213,24 @@ struct CancelOnDrop {
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        if !self.armed {
+        if !self.armed
+            || self
+                .client
+                .pending
+                .lock()
+                .unwrap()
+                .remove(&self.id)
+                .is_none()
+        {
             return;
         }
-        self.client.pending.lock().unwrap().remove(&self.id);
         let (client, id) = (self.client.clone(), self.id);
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
-                let _ = client.write_msg(&ClientMsg::Cancel { id }).await;
+                let _write = client.write.lock().await;
+                if let Ok(frame) = encode(&ClientMsg::Cancel { id }) {
+                    client.write_frame(&frame).await;
+                }
             });
         }
     }

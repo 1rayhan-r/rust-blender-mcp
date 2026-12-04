@@ -26,7 +26,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - run: cargo build --release --target ${{ matrix.target }} -p rust-blender-mcp -p bmcp-bridge
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p rust-blender-mcp -p bmcp-bridge
       - name: package
         run: |
           out=target/${{ matrix.target }}/release

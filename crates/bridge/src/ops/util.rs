@@ -47,6 +47,7 @@ pub struct Selection<'py> {
 /// what operators act on.
 pub fn select_only<'py>(py: Python<'py>, objs: &[Obj<'py>]) -> Result<Selection<'py>, OpErr> {
     let objects = bpy(py)?.path("context.view_layer.objects")?;
+    let active = objects.g("active")?;
     let mut selected = Vec::new();
     for o in objects.each()? {
         if is_selected(&o) {
@@ -55,7 +56,7 @@ pub fn select_only<'py>(py: Python<'py>, objs: &[Obj<'py>]) -> Result<Selection<
         }
     }
     let saved = Selection {
-        active: objects.g("active")?,
+        active,
         objects: objects.clone(),
         selected,
     };
@@ -69,8 +70,11 @@ pub fn select_only<'py>(py: Python<'py>, objs: &[Obj<'py>]) -> Result<Selection<
             )));
         }
     }
-    if let Some(first) = objs.first() {
-        objects.setattr("active", first)?;
+    if let Some(first) = objs.first()
+        && let Err(err) = objects.setattr("active", first)
+    {
+        saved.restore();
+        return Err(err.into());
     }
     Ok(saved)
 }

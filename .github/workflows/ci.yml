@@ -25,9 +25,9 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
-      - run: cargo build --release --workspace
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --workspace --locked
 
       # The end-to-end test drives a real headless Blender. Windows runners
       # have no OpenGL driver for it, so that one runs on Linux and macOS.
@@ -48,4 +48,7 @@ jobs:
           echo "BLENDER_PATH=$RUNNER_TEMP/Blender.app/Contents/MacOS/Blender" >> "$GITHUB_ENV"
       - name: end to end
         if: runner.os != 'Windows'
-        run: cargo test --release -p rust-blender-mcp --test e2e -- --ignored --nocapture
+        run: |
+          target/release/rust-blender-mcp install --zip "$RUNNER_TEMP/rust-blender-mcp.zip"
+          "$BLENDER_PATH" --command extension validate "$RUNNER_TEMP/rust-blender-mcp.zip"
+          cargo test --release -p rust-blender-mcp --test e2e --locked -- --ignored --nocapture

@@ -1,8 +1,8 @@
 //! Finds, launches and tracks Blender instances.
 
-use crate::client::Client;
+use crate::client::{CallError, Client};
 use anyhow::{Context, anyhow, bail};
-use bmcp_proto::{ExecPolicy, InstanceFile, app_dir, instances_dir};
+use bmcp_proto::{ExecPolicy, InstanceFile, Op, app_dir, instances_dir};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -21,6 +21,7 @@ pub struct Config {
 pub struct Sessions {
     pub cfg: Config,
     active: Mutex<Option<Arc<Client>>>,
+    lifecycle: Mutex<()>,
     children: std::sync::Mutex<Vec<tokio::process::Child>>,
 }
 
@@ -214,6 +215,7 @@ impl Sessions {
         Self {
             cfg,
             active: Mutex::new(None),
+            lifecycle: Mutex::new(()),
             children: Default::default(),
         }
     }
@@ -256,12 +258,11 @@ impl Sessions {
         }
         match last_err {
             Some(e) => Err(anyhow!("no reachable Blender instance ({e:#}).")),
-            None => Err(anyhow!("no Blender instance found.")),
+            None => match self.cfg.pid {
+                Some(pid) => Err(anyhow!("no Blender instance found for pid {pid}.")),
+                None => Err(anyhow!("no Blender instance found.")),
+            },
         }
-    }
-
-    pub async fn drop_active(&self) {
-        *self.active.lock().await = None;
     }
 
     pub async fn active_pid(&self) -> Option<u32> {
@@ -274,19 +275,100 @@ impl Sessions {
     }
 
     pub async fn select(&self, pid: u32) -> anyhow::Result<Arc<Client>> {
+        self.check_pid(pid)?;
+        let mut active = self.active.lock().await;
+        if let Some(client) = active
+            .as_ref()
+            .filter(|c| c.info.pid == pid && !c.is_closed())
+        {
+            return Ok(client.clone());
+        }
         let info = discover()
             .into_iter()
             .find(|i| i.pid == pid)
             .ok_or_else(|| anyhow!("no instance with pid {pid}"))?;
         let client = self.connect(info).await?;
-        *self.active.lock().await = Some(client.clone());
+        *active = Some(client.clone());
         Ok(client)
+    }
+
+    fn check_pid(&self, pid: u32) -> anyhow::Result<()> {
+        if let Some(pinned) = self.cfg.pid
+            && pinned != pid
+        {
+            bail!("This server is pinned to Blender pid {pinned}.");
+        }
+        Ok(())
+    }
+
+    pub async fn close(&self, pid: Option<u32>) -> anyhow::Result<u32> {
+        let _lifecycle = self.lifecycle.lock().await;
+        let pid = match pid {
+            Some(pid) => pid,
+            None => self
+                .active_pid()
+                .await
+                .context("No active Blender to close.")?,
+        };
+        self.check_pid(pid)?;
+        if !self
+            .children
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|child| child.id() == Some(pid))
+        {
+            bail!(
+                "This server can only close headless Blender instances it launched (pid {pid} is not one)."
+            );
+        }
+        let client = match self.active.lock().await.as_ref() {
+            Some(c) if c.info.pid == pid && !c.is_closed() => c.clone(),
+            _ => {
+                let info = discover()
+                    .into_iter()
+                    .find(|i| i.pid == pid)
+                    .context("Blender is no longer available.")?;
+                self.connect(info).await?
+            }
+        };
+        match client.call(Op::Shutdown, None).await {
+            Ok(_) => {}
+            Err(CallError::Failed(failure)) => bail!("{}", failure.message),
+            Err(CallError::Transport(message)) => bail!("{message}"),
+        }
+        let mut child = {
+            let mut children = self.children.lock().unwrap();
+            let index = children.iter().position(|c| c.id() == Some(pid)).unwrap();
+            children.swap_remove(index)
+        };
+        let mut active = self.active.lock().await;
+        if active.as_ref().is_some_and(|c| c.info.pid == pid) {
+            *active = None;
+        }
+        drop(active);
+        tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .context("Blender accepted shutdown but took too long to exit.")??;
+        forget(&client.info);
+        Ok(pid)
     }
 
     /// Starts Blender with the bridge loaded and makes it the active instance.
     pub async fn launch(&self, headless: bool, file: Option<&str>) -> anyhow::Result<Arc<Client>> {
+        let _lifecycle = self.lifecycle.lock().await;
+        if let Some(pid) = self.cfg.pid {
+            bail!(
+                "This server is pinned to Blender pid {pid}. Remove --pid to launch a new instance."
+            );
+        }
+        if let Some(f) = file
+            && !Path::new(f).is_file()
+        {
+            bail!("file not found: {f}");
+        }
         let blender = find_blender(self.cfg.blender.as_deref())?;
-        let dir = runtime_bridge_dir()?;
+        let dir = tokio::task::spawn_blocking(runtime_bridge_dir).await??;
         let dir_literal = serde_json::to_string(&dir.to_string_lossy())?;
         let expr = if headless {
             // The extension does not serve in background mode: inject a bridge
@@ -307,12 +389,10 @@ impl Sessions {
             cmd.arg("--background");
         }
         if let Some(f) = file {
-            if !Path::new(f).is_file() {
-                bail!("file not found: {f}");
-            }
             cmd.arg(f);
         }
-        cmd.arg("--python-expr").arg(expr);
+        cmd.args(["--python-exit-code", "1", "--python-expr"])
+            .arg(expr);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -335,12 +415,14 @@ impl Sessions {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         };
+        let client = self.connect(info).await?;
         // Headless instances are this server's to clean up; an interactive
         // one is the user's and outlives it.
         if headless {
-            self.children.lock().unwrap().push(child);
+            let mut children = self.children.lock().unwrap();
+            children.retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
+            children.push(child);
         }
-        let client = self.connect(info).await?;
         *self.active.lock().await = Some(client.clone());
         Ok(client)
     }

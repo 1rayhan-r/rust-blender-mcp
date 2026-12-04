@@ -1,7 +1,8 @@
 //! Turns the PNG tiles the bridge renders into one labelled, compressed image.
 
 use anyhow::Context;
-use image::{DynamicImage, Rgb, RgbImage, imageops::FilterType};
+use image::{DynamicImage, ImageReader, Rgb, RgbImage, imageops::FilterType};
+use std::io::Cursor;
 
 /// 5x7 bitmap font, one row per byte, most significant of 5 bits on the left.
 const GLYPHS: &[(char, [u8; 7])] = &[
@@ -123,33 +124,53 @@ fn fit(img: RgbImage, max_side: u32) -> RgbImage {
 
 /// Lays labelled tiles out on a near-square grid. Returns JPEG bytes.
 pub fn contact_sheet(tiles: &[(String, Vec<u8>)], max_side: u32) -> anyhow::Result<Vec<u8>> {
-    let decoded: Vec<(String, RgbImage)> = tiles
-        .iter()
-        .map(|(label, bytes)| {
-            Ok((
-                label.clone(),
-                flatten(image::load_from_memory(bytes).context("decoding a view")?),
-            ))
-        })
-        .collect::<anyhow::Result<_>>()?;
-    anyhow::ensure!(!decoded.is_empty(), "no views to compose");
-    let n = decoded.len() as u32;
+    anyhow::ensure!(!tiles.is_empty(), "no views to compose");
+    let n = tiles.len() as u32;
     let cols = (n as f64).sqrt().ceil() as u32;
     let rows = n.div_ceil(cols);
-    let tw = decoded.iter().map(|(_, i)| i.width()).max().unwrap_or(1);
-    let th = decoded.iter().map(|(_, i)| i.height()).max().unwrap_or(1);
-    let gap = 4;
-    let (cw, ch) = (tw + gap, th + BAR + gap);
+    let (mut width, mut height) = (1, 1);
+    for (_, bytes) in tiles {
+        let (w, h) = ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()?
+            .into_dimensions()
+            .context("reading the dimensions of a view")?;
+        width = width.max(w);
+        height = height.max(h);
+    }
+
+    // Work at preview scale and decode one tile at a time. Keep labels at
+    // their native size when there is room to draw them.
+    let gap = 4u32;
+    let longest = (u64::from(cols) * (u64::from(width) + u64::from(gap)))
+        .max(u64::from(rows) * (u64::from(height) + u64::from(BAR + gap)))
+        + u64::from(gap);
+    let scale = (f64::from(max_side) / longest as f64).min(1.0);
+    let scaled = |n: u32| (f64::from(n) * scale).floor() as u32;
+    let gap = scaled(gap).max(1);
+    let tw = scaled(width).max(1);
+    let cell_height = scaled(height.saturating_add(BAR)).max(1);
+    let bar = if cell_height >= BAR * 2 { BAR } else { 0 };
+    let th = cell_height - bar;
+    let (cw, ch) = (tw + gap, cell_height + gap);
     let mut sheet = RgbImage::from_pixel(cols * cw + gap, rows * ch + gap, Rgb([24, 24, 28]));
-    for (i, (label, tile)) in decoded.iter().enumerate() {
+    for (i, (label, bytes)) in tiles.iter().enumerate() {
         let (c, r) = (i as u32 % cols, i as u32 / cols);
         let (x, y) = (gap + c * cw, gap + r * ch);
-        draw_text(&mut sheet, x + 4, y + 4, label, Rgb([235, 235, 235]));
+        if bar > 0 {
+            let chars = tw.saturating_sub(8) / (6 * SCALE);
+            let label: String = label.chars().take(chars as usize).collect();
+            draw_text(&mut sheet, x + 4, y + 4, &label, Rgb([235, 235, 235]));
+        }
+        let tile = flatten(image::load_from_memory(bytes).context("decoding a view")?);
+        let scale =
+            (f64::from(tw) / f64::from(tile.width())).min(f64::from(th) / f64::from(tile.height()));
+        let tile_limit = (f64::from(tile.width().max(tile.height())) * scale) as u32;
+        let tile = fit(tile, tile_limit);
         image::imageops::replace(
             &mut sheet,
-            tile,
+            &tile,
             (x + (tw - tile.width()) / 2) as i64,
-            (y + BAR) as i64,
+            (y + bar) as i64,
         );
     }
     to_jpeg(&fit(sheet, max_side), 88)
@@ -205,6 +226,13 @@ mod tests {
         .unwrap();
         let decoded = image::load_from_memory(&sheet).unwrap();
         assert!(decoded.width() > 80 && decoded.height() > 30);
+        let small_sheet = contact_sheet(
+            &[("front".into(), tile.clone()), ("top".into(), tile.clone())],
+            32,
+        )
+        .unwrap();
+        let decoded = image::load_from_memory(&small_sheet).unwrap();
+        assert!((25..=32).contains(&decoded.width().max(decoded.height())));
         let jpeg = preview(&tile, 64).unwrap();
         assert_eq!(
             preview(&jpeg, 64).unwrap(),

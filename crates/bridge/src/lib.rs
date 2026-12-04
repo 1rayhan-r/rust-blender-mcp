@@ -21,7 +21,6 @@ use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use runtime::{RUNTIME, Runtime, lock};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const ACTIVE_MARK: &str = "_bmcp_bridge_pipe";
@@ -49,17 +48,9 @@ fn start_inner(py: Python<'_>, headless: bool) -> PyResult<String> {
         .extract()?;
     runtime::set_main_thread(tid);
 
-    let slot = Arc::new(Mutex::new(None));
-    let started = transport::start(
-        version.clone(),
-        headless,
-        runtime::make_interrupt(slot.clone()),
-    )
-    .map_err(io_err)?;
-    *lock(&slot) = Some(started.shared.clone());
-
     let dir = bmcp_proto::instances_dir();
     std::fs::create_dir_all(&dir).map_err(io_err)?;
+    let started = transport::start(version.clone(), headless).map_err(io_err)?;
     let info_path = dir.join(format!("{}.json", std::process::id()));
     let info = InstanceFile {
         pid: std::process::id(),
@@ -158,6 +149,14 @@ fn status() -> String {
     }
 }
 
+/// Open MCP connections, or None when the bridge is stopped.
+#[pyfunction]
+fn connection_count() -> Option<usize> {
+    lock(&RUNTIME)
+        .as_ref()
+        .map(|rt| rt.shared.connections.load(Ordering::SeqCst))
+}
+
 #[pymodule]
 fn bmcp_bridge(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(start, m)?)?;
@@ -165,6 +164,7 @@ fn bmcp_bridge(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(tick, m)?)?;
     m.add_function(wrap_pyfunction!(serve_forever, m)?)?;
     m.add_function(wrap_pyfunction!(status, m)?)?;
+    m.add_function(wrap_pyfunction!(connection_count, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

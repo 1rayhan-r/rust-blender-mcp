@@ -169,6 +169,34 @@ fn full_workflow() {
 
     let launched = mcp.ok("session", json!({"action": "launch", "headless": true}));
     assert!(launched.text.contains("headless"), "{}", launched.text);
+    let pid: u32 = launched
+        .text
+        .split_once("pid ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let invalid_timeout = mcp.call("exec", json!({"code": "42", "timeout_s": 1e100}));
+    assert!(
+        invalid_timeout.error && invalid_timeout.text.contains("timeout_s"),
+        "{}",
+        invalid_timeout.text
+    );
+    let timeout = mcp.call(
+        "exec",
+        json!({"code": "while True: pass", "timeout_s": 0.1}),
+    );
+    assert!(
+        timeout.error && timeout.text.contains("interrupted"),
+        "{}",
+        timeout.text
+    );
+    let clean = mcp.ok("file", json!({}));
+    assert!(clean.text.contains("unsaved changes: no"), "{}", clean.text);
 
     // Geometry in, as one transaction with a diff.
     let made = mcp.ok(
@@ -250,9 +278,28 @@ fn full_workflow() {
     // Out to disk and back.
     let path = std::env::temp_dir().join(format!("bmcp_e2e_{}.glb", std::process::id()));
     let path_s = path.to_string_lossy().replace('\\', "/");
-    mcp.ok(
+    mcp.ok("exec", json!({"code": "D.objects.new('E2E_Unlinked', None)\nC.view_layer.objects.active = D.objects['Cube']\nD.objects['Cube'].select_set(True)"}));
+    let selection = json!({"code": "(C.view_layer.objects.active.name, sorted(o.name for o in C.selected_objects))", "read_only": true});
+    let before = mcp.ok("exec", selection.clone());
+    let failed_export = mcp.call(
         "export",
-        json!({"path": path_s, "objects": ["E2E_Pyramid"], "preset": "godot"}),
+        json!({"path": path_s, "objects": ["E2E_Pyramid", "E2E_Unlinked"]}),
+    );
+    assert!(
+        failed_export.error && failed_export.text.contains("view layer"),
+        "{}",
+        failed_export.text
+    );
+    assert_eq!(mcp.ok("exec", selection).text, before.text);
+
+    let exported = mcp.ok(
+        "export",
+        json!({"path": path_s, "objects": ["E2E_Pyr*", "E2E_Pyramid"], "preset": "godot"}),
+    );
+    assert!(
+        exported.text.contains("Exported 1 object(s)"),
+        "{}",
+        exported.text
     );
     assert!(
         path.metadata().map(|m| m.len() > 100).unwrap_or(false),
@@ -274,7 +321,7 @@ fn full_workflow() {
 
     structured_tools(&mut mcp);
     prompts_and_resources(&mut mcp);
-    policies();
+    policies(pid);
 
     let closed = mcp.ok("session", json!({"action": "close"}));
     assert!(closed.text.contains("Closed"), "{}", closed.text);
@@ -484,8 +531,9 @@ fn prompts_and_resources(mcp: &mut Mcp) {
 }
 
 /// Servers started with restrictions, talking to the same Blender.
-fn policies() {
-    let mut read_only = Mcp::start_with(&["--read-only"]);
+fn policies(pid: u32) {
+    let pid_arg = pid.to_string();
+    let mut read_only = Mcp::start_with(&["--read-only", "--pid", &pid_arg]);
     let seen = read_only.ok("scene", json!({}));
     assert!(seen.text.contains("E2E_Pyramid"), "{}", seen.text);
     let denied = read_only.call("object", json!({"action": "create", "kind": "cube"}));
@@ -496,9 +544,21 @@ fn policies() {
     );
     let measured = read_only.ok("measure", json!({"action": "bounds"}));
     assert!(measured.text.contains("E2E_Pyramid"), "{}", measured.text);
+    let switched = read_only.call("session", json!({"action": "use", "pid": 0}));
+    assert!(
+        switched.error && switched.text.contains("pinned"),
+        "{}",
+        switched.text
+    );
+    let closed = read_only.call("session", json!({"action": "close", "pid": pid}));
+    assert!(
+        closed.error && closed.text.contains("it launched"),
+        "{}",
+        closed.text
+    );
     drop(read_only);
 
-    let mut no_exec = Mcp::start_with(&["--exec", "off"]);
+    let mut no_exec = Mcp::start_with(&["--exec", "off", "--pid", &pid_arg]);
     let denied = no_exec.call("exec", json!({"code": "1 + 1"}));
     assert!(denied.error, "{}", denied.text);
     // The structured tools still work without Python.

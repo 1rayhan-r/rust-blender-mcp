@@ -47,6 +47,7 @@ for (const [target, [os, cpu]] of Object.entries(TARGETS)) {
   mkdirSync(path.join(dir, "bin"), { recursive: true });
   copyFileSync(src, path.join(dir, "bin", exe));
   copyFileSync(libSrc, path.join(dir, "bin", lib));
+  copyFileSync(path.join(root, "LICENSE"), path.join(dir, "LICENSE"));
   chmodSync(path.join(dir, "bin", exe), 0o755);
   const pkg = {
     name,

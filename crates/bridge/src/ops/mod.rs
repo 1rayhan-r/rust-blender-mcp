@@ -24,7 +24,7 @@ pub mod uv;
 use crate::error::{OpErr, OpResult};
 use crate::px::{Px, bpy};
 use crate::transport::Job;
-use crate::{ctx, prof, snapshot};
+use crate::{ctx, prof, runtime, snapshot};
 use bmcp_proto::{Op, Reply};
 use pyo3::prelude::*;
 
@@ -40,6 +40,7 @@ fn transaction(py: Python<'_>, label: &str, f: impl FnOnce() -> OpResult) -> OpR
     prof::mark("op");
     let outcome = match result {
         Ok(reply) => {
+            runtime::set_dirty(true);
             let _ = bpy(py).and_then(|b| b.path("context.view_layer")?.call_method0("update"));
             prof::mark("update");
             ctx::undo_push(py, &format!("MCP: {label}"));
@@ -48,6 +49,9 @@ fn transaction(py: Python<'_>, label: &str, f: impl FnOnce() -> OpResult) -> OpR
         }
         Err(e) => {
             let rolled_back = ctx::rollback(py);
+            if !rolled_back {
+                runtime::set_dirty(true);
+            }
             let mut failure = e.into_failure(py);
             failure.message.push_str(if rolled_back {
                 "\nThe scene was rolled back."

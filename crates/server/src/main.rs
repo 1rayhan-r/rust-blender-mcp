@@ -149,8 +149,8 @@ async fn main() -> anyhow::Result<()> {
                         println!("[saved {} bytes to {}]", jpeg.len(), path.display());
                     }
                 }
-                Err(client::CallError::Failed(f)) => println!("FAILED {:?}: {}", f.kind, f.message),
-                Err(client::CallError::Transport(m)) => println!("TRANSPORT: {m}"),
+                Err(client::CallError::Failed(f)) => anyhow::bail!("{:?}: {}", f.kind, f.message),
+                Err(client::CallError::Transport(m)) => anyhow::bail!("{m}"),
             }
             eprintln!("({:.1} ms)", started.elapsed().as_secs_f64() * 1000.0);
         }

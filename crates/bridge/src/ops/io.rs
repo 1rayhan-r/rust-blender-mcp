@@ -1,5 +1,6 @@
 //! Files: export with engine presets, import, open/save, undo.
 
+use super::util::select_only;
 use crate::error::{OpErr, OpResult, describe, invalid};
 use crate::px::{Obj, Px, bpy, json_to_py};
 use crate::{ctx, kwargs, lookup, snapshot};
@@ -205,48 +206,30 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
 
     // Explicit objects, else the selection when asked for, else everything.
     let all = scene.g("objects")?.each()?;
-    let was_selected: Vec<bool> = all
+    let selected_count = all
         .iter()
-        .map(|o| {
+        .filter(|o| {
             o.call_method0("select_get")
                 .and_then(|s| s.is_truthy())
                 .unwrap_or(false)
         })
-        .collect();
-    let view_layer = bpy.path("context.view_layer")?;
-    let was_active = view_layer.path("objects.active")?;
-    let mut restore = false;
-    let count;
-    let use_selection;
-    if !a.objects.is_empty() {
-        let targets: Vec<Obj<'_>> = a
-            .objects
-            .iter()
-            .map(|n| lookup::object(py, n))
-            .collect::<Result<_, _>>()?;
-        for o in &all {
-            let _ = o.call_method1("select_set", (false,));
-        }
-        for t in &targets {
-            t.call_method1("select_set", (true,)).map_err(|_| {
-                invalid(format!(
-                    "'{}' cannot be selected (hidden or not in this view layer)",
-                    t.string("name").unwrap_or_default()
-                ))
-            })?;
-        }
-        view_layer.g("objects")?.setattr("active", &targets[0])?;
-        restore = true;
-        count = targets.len();
-        use_selection = true;
+        .count();
+    let targets = if a.objects.is_empty() {
+        Vec::new()
     } else {
-        let n = was_selected.iter().filter(|s| **s).count();
-        if a.selected && n == 0 {
+        lookup::objects(py, &a.objects)?
+    };
+    let use_selection = !targets.is_empty() || a.selected;
+    let count = if !targets.is_empty() {
+        targets.len()
+    } else if a.selected {
+        if selected_count == 0 {
             return Err(invalid("selected=true but nothing is selected"));
         }
-        use_selection = a.selected;
-        count = if use_selection { n } else { all.len() };
-    }
+        selected_count
+    } else {
+        all.len()
+    };
 
     let mut base = exp.base.as_object().cloned().unwrap_or_default();
     base.extend(preset_kw.as_object().cloned().unwrap_or_default());
@@ -254,14 +237,20 @@ pub fn export(py: Python<'_>, a: &ExportArgs) -> OpResult {
     base.insert("filepath".into(), json!(a.path));
     let op = bpy.g("ops")?.path(exp.op)?;
     let ov = ctx::enter(py)?;
-    let result = op_kwargs(py, &op, &base, &a.options).and_then(|kw| call_op(py, exp.op, &kw));
-    ov.exit();
-    if restore {
-        for (o, sel) in all.iter().zip(&was_selected) {
-            let _ = o.call_method1("select_set", (*sel,));
+    let result = (|| {
+        let kw = op_kwargs(py, &op, &base, &a.options)?;
+        let selection = if targets.is_empty() {
+            None
+        } else {
+            Some(select_only(py, &targets)?)
+        };
+        let result = call_op(py, exp.op, &kw);
+        if let Some(selection) = selection {
+            selection.restore();
         }
-        let _ = view_layer.g("objects")?.setattr("active", was_active);
-    }
+        result
+    })();
+    ov.exit();
     result?;
     let size = std::fs::metadata(&a.path).map(|m| m.len()).map_err(|_| {
         invalid(format!(
@@ -336,7 +325,6 @@ pub fn file(py: Python<'_>, a: &FileArgs) -> OpResult {
     let data = bpy.g("data")?;
     let current = data.string("filepath")?;
     let dirty = crate::runtime::is_dirty(py);
-    let wm = bpy.path("ops.wm")?;
     let guard_unsaved = |what: &str| -> Result<(), OpErr> {
         if dirty && !a.discard_changes {
             return Err(invalid(format!(
@@ -391,15 +379,14 @@ pub fn file(py: Python<'_>, a: &FileArgs) -> OpResult {
                 return Err(invalid(format!("file not found: {path}")));
             }
             guard_unsaved("open")?;
-            wm.g("open_mainfile")?
-                .call((), Some(&kwargs!(py, "filepath" => path)))?;
+            call_op(py, "wm.open_mainfile", &kwargs!(py, "filepath" => path))?;
             crate::runtime::set_dirty(false);
             ctx::reset_baseline();
             Ok(Reply::text(format!("Opened {path}.")))
         }
         FileAction::New => {
             guard_unsaved("start a new file")?;
-            wm.g("read_homefile")?.call0()?;
+            call_op(py, "wm.read_homefile", &PyDict::new(py))?;
             crate::runtime::set_dirty(false);
             ctx::reset_baseline();
             Ok(Reply::text("Started a new file from the startup scene."))
@@ -410,7 +397,7 @@ pub fn file(py: Python<'_>, a: &FileArgs) -> OpResult {
                     "the file has never been saved; use save_as with a path",
                 ));
             }
-            wm.g("save_mainfile")?.call0()?;
+            call_op(py, "wm.save_mainfile", &PyDict::new(py))?;
             crate::runtime::set_dirty(false);
             Ok(Reply::text(format!("Saved {current}.")))
         }
@@ -424,8 +411,11 @@ pub fn file(py: Python<'_>, a: &FileArgs) -> OpResult {
                     .map_err(|e| invalid(format!("cannot create {}: {e}", dir.display())))?;
             }
             let copy = a.action == FileAction::SaveCopy;
-            wm.g("save_as_mainfile")?
-                .call((), Some(&kwargs!(py, "filepath" => path, "copy" => copy)))?;
+            call_op(
+                py,
+                "wm.save_as_mainfile",
+                &kwargs!(py, "filepath" => path, "copy" => copy),
+            )?;
             if !copy {
                 crate::runtime::set_dirty(false);
             }
@@ -454,6 +444,9 @@ pub fn undo(py: Python<'_>, a: &UndoArgs) -> OpResult {
     }
     ov.exit();
     let word = if a.redo { "Redid" } else { "Undid" };
+    if done > 0 {
+        crate::runtime::set_dirty(true);
+    }
     let mut text = format!("{word} {done} of {steps} step(s).");
     if done < steps {
         text.push_str(" Nothing more in the history.");

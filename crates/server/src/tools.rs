@@ -153,12 +153,9 @@ impl BlenderServer {
                 FailKind::Cancelled => format!("Cancelled: {}", f.message),
                 FailKind::Internal => format!("Internal error: {}", f.message),
             })),
-            Err(CallError::Transport(msg)) => {
-                self.sessions.drop_active().await;
-                Err(error_result(format!(
-                    "Lost the connection to Blender: {msg}. Call again to reconnect."
-                )))
-            }
+            Err(CallError::Transport(msg)) => Err(error_result(format!(
+                "Lost the connection to Blender: {msg}. Call again to reconnect."
+            ))),
         }
     }
 
@@ -618,24 +615,10 @@ impl BlenderServer {
                 Ok(c) => text_result(format!("Launched and active: {}", describe(&c))),
                 Err(e) => error_result(format!("{e:#}")),
             },
-            SessionAction::Close => {
-                if let Some(pid) = args.pid
-                    && let Err(e) = self.sessions.select(pid).await
-                {
-                    return Ok(error_result(format!("{e:#}")));
-                }
-                match self.sessions.client().await {
-                    Ok(c) if !c.ack.headless => error_result(
-                        "Refusing to close an interactive Blender: the user may have unsaved work.",
-                    ),
-                    Ok(c) => {
-                        let _ = c.call(Op::Shutdown, None).await;
-                        self.sessions.drop_active().await;
-                        text_result(format!("Closed pid {}", c.info.pid))
-                    }
-                    Err(e) => error_result(format!("{e:#}")),
-                }
-            }
+            SessionAction::Close => match self.sessions.close(args.pid).await {
+                Ok(pid) => text_result(format!("Closed pid {pid}")),
+                Err(e) => error_result(format!("{e:#}")),
+            },
         })
     }
 }

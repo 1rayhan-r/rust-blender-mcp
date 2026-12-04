@@ -7,7 +7,7 @@ use bmcp_proto::{
 };
 use crossbeam_channel::{Receiver, Sender};
 use interprocess::local_socket::{ListenerOptions, Stream, prelude::*};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,6 +23,10 @@ pub struct Conn {
 }
 
 impl Conn {
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
+    }
+
     pub fn send(&self, msg: &BridgeMsg) {
         if !self.alive.load(Ordering::Relaxed) {
             return;
@@ -56,25 +60,71 @@ pub struct JobKey {
     pub id: u64,
 }
 
+#[derive(Default)]
+struct Jobs {
+    /// Keys the main thread has yet to pick up, with their cancellation flags.
+    queued: HashMap<JobKey, bool>,
+    running: Option<JobKey>,
+}
+
 pub struct Shared {
     pub token: String,
     pub pipe: String,
     pub blender_version: String,
     pub headless: bool,
-    pub queue: Sender<Job>,
+    queue: Sender<Job>,
     pub shutdown: AtomicBool,
     pub connections: AtomicUsize,
     pub ever_connected: AtomicBool,
     pub last_disconnect: Mutex<Option<Instant>>,
-    /// Jobs cancelled while still queued.
-    pub cancelled: Mutex<HashSet<JobKey>>,
-    /// Job currently executing on the main thread.
-    pub running: Mutex<Option<JobKey>>,
+    jobs: Mutex<Jobs>,
     /// True once the running job was asked to stop; native loops poll it.
     pub cancel: AtomicBool,
-    /// Set by a reader thread to ask the main thread to interrupt itself.
-    pub interrupt: Box<dyn Fn() + Send + Sync>,
     next_conn: AtomicU64,
+}
+
+impl Shared {
+    fn enqueue(&self, job: Job) -> bool {
+        let key = JobKey {
+            conn: job.conn.id,
+            id: job.id,
+        };
+        let mut jobs = crate::runtime::lock(&self.jobs);
+        jobs.queued.insert(key, false);
+        if self.queue.send(job).is_err() {
+            jobs.queued.remove(&key);
+            return false;
+        }
+        true
+    }
+
+    // The main thread calls these with the GIL released. An interrupt holds
+    // the same lock while acquiring the GIL, so it cannot reach the next job.
+    pub fn begin(&self, key: JobKey, conn: &Conn) -> bool {
+        let mut jobs = crate::runtime::lock(&self.jobs);
+        if jobs.queued.remove(&key).unwrap_or(true) || !conn.is_alive() {
+            return false;
+        }
+        self.cancel.store(false, Ordering::SeqCst);
+        jobs.running = Some(key);
+        true
+    }
+
+    pub fn finish(&self) {
+        crate::runtime::lock(&self.jobs).running = None;
+    }
+
+    pub fn interrupt(&self, key: JobKey, cancelled: bool) {
+        let mut jobs = crate::runtime::lock(&self.jobs);
+        if jobs.running == Some(key) {
+            if cancelled {
+                self.cancel.store(true, Ordering::SeqCst);
+            }
+            crate::runtime::raise_interrupt();
+        } else if cancelled && let Some(flag) = jobs.queued.get_mut(&key) {
+            *flag = true;
+        }
+    }
 }
 
 pub fn random_hex(bytes: usize) -> String {
@@ -92,11 +142,7 @@ pub struct Started {
     pub rx: Receiver<Job>,
 }
 
-pub fn start(
-    blender_version: String,
-    headless: bool,
-    interrupt: Box<dyn Fn() + Send + Sync>,
-) -> io::Result<Started> {
+pub fn start(blender_version: String, headless: bool) -> io::Result<Started> {
     let pipe = format!("bmcp-{}-{}", std::process::id(), random_hex(6));
     let listener = ListenerOptions::new()
         .name(socket_name(&pipe)?)
@@ -112,10 +158,8 @@ pub fn start(
         connections: AtomicUsize::new(0),
         ever_connected: AtomicBool::new(false),
         last_disconnect: Mutex::new(None),
-        cancelled: Mutex::new(HashSet::new()),
-        running: Mutex::new(None),
+        jobs: Mutex::new(Jobs::default()),
         cancel: AtomicBool::new(false),
-        interrupt,
         next_conn: AtomicU64::new(1),
     });
     let sh = shared.clone();
@@ -190,31 +234,18 @@ fn serve(stream: Stream, sh: Arc<Shared>) -> Result<(), bmcp_proto::ProtoError> 
     loop {
         match read_frame::<_, ClientMsg>(&mut rx) {
             Ok(ClientMsg::Request { id, op }) => {
-                if sh
-                    .queue
-                    .send(Job {
-                        queued: Instant::now(),
-                        id,
-                        op,
-                        conn: conn.clone(),
-                    })
-                    .is_err()
-                {
+                if !sh.enqueue(Job {
+                    queued: Instant::now(),
+                    id,
+                    op,
+                    conn: conn.clone(),
+                }) {
                     break;
                 }
             }
             Ok(ClientMsg::Cancel { id }) => {
                 let key = JobKey { conn: conn.id, id };
-                let running = *sh.running.lock().unwrap_or_else(|p| p.into_inner());
-                if running == Some(key) {
-                    sh.cancel.store(true, Ordering::SeqCst);
-                    (sh.interrupt)();
-                } else {
-                    sh.cancelled
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert(key);
-                }
+                sh.interrupt(key, true);
             }
             Err(_) => break,
         }

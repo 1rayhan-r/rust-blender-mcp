@@ -45,7 +45,13 @@ pub fn enter(py: Python<'_>) -> PyResult<Override<'_>> {
 
 impl Override<'_> {
     pub fn exit(self) {
-        if let Some(cm) = self.cm {
+        drop(self);
+    }
+}
+
+impl Drop for Override<'_> {
+    fn drop(&mut self) {
+        if let Some(cm) = &self.cm {
             let py = cm.py();
             // The script may have closed the window or loaded another file.
             let _ = cm.call_method1("__exit__", (py.None(), py.None(), py.None()));
@@ -63,8 +69,8 @@ pub fn ensure_baseline(py: Python<'_>) {
     let background = bpy(py)
         .and_then(|b| b.path("app.background")?.extract::<bool>())
         .unwrap_or(false);
-    if background && !BASELINE.swap(true, Ordering::SeqCst) {
-        undo_push(py, "MCP baseline");
+    if background && !BASELINE.load(Ordering::SeqCst) && undo_push(py, "MCP baseline") {
+        BASELINE.store(true, Ordering::SeqCst);
     }
 }
 
@@ -74,12 +80,13 @@ pub fn reset_baseline() {
 
 /// Adds an undo step for everything done since the previous one.
 pub fn undo_push(py: Python<'_>, message: &str) -> bool {
-    let run = || -> PyResult<()> {
-        let kw = kwargs!(py, "message" => message);
-        bpy(py)?.path("ops.ed.undo_push")?.call((), Some(&kw))?;
-        Ok(())
-    };
-    run().is_ok()
+    bpy(py)
+        .and_then(|b| {
+            let kw = kwargs!(py, "message" => message);
+            b.path("ops.ed.undo_push")?.call((), Some(&kw))
+        })
+        .and_then(|result| result.contains("FINISHED"))
+        .unwrap_or(false)
 }
 
 /// Discards uncommitted changes by snapshotting them and stepping back.
@@ -87,9 +94,8 @@ pub fn rollback(py: Python<'_>) -> bool {
     if !undo_push(py, "MCP failed step") {
         return false;
     }
-    let run = || -> PyResult<()> {
-        bpy(py)?.path("ops.ed.undo")?.call0()?;
-        Ok(())
-    };
-    run().is_ok()
+    bpy(py)
+        .and_then(|b| b.path("ops.ed.undo")?.call0())
+        .and_then(|result| result.contains("FINISHED"))
+        .unwrap_or(false)
 }

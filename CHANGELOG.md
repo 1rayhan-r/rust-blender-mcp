@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.2
+
+- The MCP sidebar in Blender shows the bridge status, client count, version and process ID. Copy the PID or open the setup guide from the panel.
+- The extension ZIP passes Blender's manifest validator, which rejected the previous tagline.
+- Object-name globs work in exports. A failed export restores the active object and selection.
+- Preview sheets decode one tile at a time and compose at preview scale. Animation renders stream frame ranges and restore the output path once. Wildcard matching avoids recursive backtracking.
+- Cancelling a request keeps the connection usable and targets the correct Blender job. Closing a session waits for the owned headless process to exit, and `--pid` keeps the server on the selected instance.
+- Invalid script timeouts return an argument error. A successful rollback in headless mode preserves the previous unsaved-changes state.
+- File commands report Blender operator failures and the CLI returns a failing exit status when a raw call fails.
+
 ## 0.2.1
 
 Faster, measured with `docs/bench.mjs`.

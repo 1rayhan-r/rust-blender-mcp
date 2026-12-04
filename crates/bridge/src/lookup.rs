@@ -25,17 +25,32 @@ pub const KINDS: &[(&str, &str)] = &[
 
 /// Case-insensitive glob with * and ?.
 pub fn glob(pattern: &str, text: &str) -> bool {
-    fn go(p: &[char], t: &[char]) -> bool {
-        match p.split_first() {
-            None => t.is_empty(),
-            Some(('*', rest)) => (0..=t.len()).any(|i| go(rest, &t[i..])),
-            Some(('?', rest)) => !t.is_empty() && go(rest, &t[1..]),
-            Some((c, rest)) => t.first() == Some(c) && go(rest, &t[1..]),
+    let pattern = pattern.to_lowercase();
+    let text = text.to_lowercase();
+    let mut pattern = pattern.chars();
+    let mut text = text.chars();
+    let mut retry = None;
+    while let Some(c) = text.clone().next() {
+        match pattern.clone().next() {
+            Some('*') => {
+                pattern.next();
+                retry = Some((pattern.clone(), text.clone()));
+            }
+            Some(p) if p == '?' || p == c => {
+                pattern.next();
+                text.next();
+            }
+            _ => {
+                let Some((after_star, consumed)) = &mut retry else {
+                    return false;
+                };
+                consumed.next();
+                pattern = after_star.clone();
+                text = consumed.clone();
+            }
         }
     }
-    let p: Vec<char> = pattern.to_lowercase().chars().collect();
-    let t: Vec<char> = text.to_lowercase().chars().collect();
-    go(&p, &t)
+    pattern.all(|c| c == '*')
 }
 
 /// Gets collection[name], or fails listing the closest names.
@@ -150,4 +165,18 @@ pub fn target<'py>(py: Python<'py>, target: &str) -> Result<Obj<'py>, OpErr> {
             crate::error::describe(py, &e)
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::glob;
+
+    #[test]
+    fn globs_handle_unicode_and_repeated_wildcards() {
+        assert!(glob("WÄLL**.00?", "wäll.001"));
+        assert!(glob("*ab*ac", "ababac"));
+        assert!(glob("**", ""));
+        assert!(!glob("?", "éé"));
+        assert!(!glob(&format!("{}b", "*a".repeat(64)), &"a".repeat(128)));
+    }
 }

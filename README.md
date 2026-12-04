@@ -39,6 +39,8 @@ claude mcp add --scope user blender -- rust-blender-mcp
 Any other client: `{"mcpServers": {"blender": {"command": "rust-blender-mcp"}}}`.
 
 Open Blender and ask for something. `rust-blender-mcp doctor` checks the whole chain.
+In Blender, open the 3D Viewport sidebar with **N** and select **MCP** to see
+the bridge status, connected clients, and Blender PID.
 
 ## Tools
 

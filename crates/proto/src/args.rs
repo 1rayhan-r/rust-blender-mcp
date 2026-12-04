@@ -459,7 +459,7 @@ pub struct ExportArgs {
     /// Destination file. The extension picks the format (glb, gltf, fbx, obj,
     /// stl, ply, usd, usdc, usda, usdz, abc) unless a preset does.
     pub path: String,
-    /// Objects to export. Default: the whole scene.
+    /// Object names or globs to export. Default: the whole scene.
     #[serde(default)]
     pub objects: Vec<String>,
     /// Export only the currently selected objects.

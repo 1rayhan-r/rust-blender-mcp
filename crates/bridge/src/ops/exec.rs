@@ -2,7 +2,7 @@
 //! expression returned, an undo step on success, a rollback on failure, and a
 //! diff of what changed.
 
-use crate::error::{OpErr, OpResult, denied, describe};
+use crate::error::{OpErr, OpResult, denied, describe, invalid};
 use crate::px::{Obj, Px, bpy};
 use crate::transport::Job;
 use crate::{ctx, guard, runtime, snapshot};
@@ -89,12 +89,17 @@ impl<'py> Capture<'py> {
     }
 
     fn finish(self) -> String {
-        let _ = self.sys.setattr("stdout", self.old_out);
-        let _ = self.sys.setattr("stderr", self.old_err);
         self.buf
             .call_method0("getvalue")
             .and_then(|v| v.extract())
             .unwrap_or_default()
+    }
+}
+
+impl Drop for Capture<'_> {
+    fn drop(&mut self) {
+        let _ = self.sys.setattr("stdout", &self.old_out);
+        let _ = self.sys.setattr("stderr", &self.old_err);
     }
 }
 
@@ -106,6 +111,10 @@ pub fn run(py: Python<'_>, job: &Job, a: &ExecArgs) -> OpResult {
         ));
     }
     let max_output = a.max_output.unwrap_or(DEFAULT_MAX_OUTPUT).max(200);
+    let timeout = a.timeout_s.unwrap_or(DEFAULT_TIMEOUT_S);
+    let limit = Duration::try_from_secs_f64(timeout).map_err(|_| {
+        invalid("timeout_s must be a non-negative number of seconds within the supported duration")
+    })?;
     let filename = format!("<mcp:{}>", COUNTER.fetch_add(1, Ordering::Relaxed));
     let ast = py.import("ast")?;
     let builtins = py.import("builtins")?;
@@ -142,11 +151,6 @@ pub fn run(py: Python<'_>, job: &Job, a: &ExecArgs) -> OpResult {
     }
     let main = compile.call1((&tree, &filename, "exec"))?;
 
-    // Lets tracebacks show the offending source line.
-    let linecache = py.import("linecache")?.getattr("cache")?;
-    let lines = a.code.split_inclusive('\n').collect::<Vec<_>>();
-    linecache.set_item(&filename, (a.code.len(), py.None(), lines, &filename))?;
-
     crate::prof::mark("parse");
     let before = if a.read_only {
         None
@@ -161,9 +165,11 @@ pub fn run(py: Python<'_>, job: &Job, a: &ExecArgs) -> OpResult {
         ctx::ensure_baseline(py);
     }
     let capture = Capture::start(py)?;
-    let timeout = a.timeout_s.unwrap_or(DEFAULT_TIMEOUT_S);
-    let watchdog =
-        (timeout > 0.0).then(|| runtime::watchdog(job, Duration::from_secs_f64(timeout)));
+    // Lets tracebacks show the offending source line.
+    let linecache = py.import("linecache")?.getattr("cache")?;
+    let lines = a.code.split_inclusive('\n').collect::<Vec<_>>();
+    linecache.set_item(&filename, (a.code.len(), py.None(), lines, &filename))?;
+    let watchdog = (!limit.is_zero()).then(|| runtime::watchdog(job, limit));
 
     let outcome = (|| -> PyResult<Option<String>> {
         builtins.getattr("exec")?.call1((&main, &ns))?;
@@ -184,20 +190,25 @@ pub fn run(py: Python<'_>, job: &Job, a: &ExecArgs) -> OpResult {
     if !a.read_only {
         match &outcome {
             Ok(_) => {
+                runtime::set_dirty(true);
                 let _ = bpy(py).and_then(|b| b.path("context.view_layer")?.call_method0("update"));
                 crate::prof::mark("update");
                 ctx::undo_push(py, &format!("MCP: {label}"));
                 crate::prof::mark("undo_push");
             }
-            Err(_) => rolled_back = ctx::rollback(py),
+            Err(_) => {
+                rolled_back = ctx::rollback(py);
+                if !rolled_back {
+                    runtime::set_dirty(true);
+                }
+            }
         }
     }
     ov.exit();
     let stdout = capture.finish();
-    let _ = linecache.del_item(&filename);
-
     match outcome {
         Ok(value) => {
+            let _ = linecache.del_item(&filename);
             let mut text = String::new();
             if !stdout.trim().is_empty() {
                 text.push_str(stdout.trim_end());
@@ -227,6 +238,7 @@ pub fn run(py: Python<'_>, job: &Job, a: &ExecArgs) -> OpResult {
             } else {
                 traceback(py, &e)
             };
+            let _ = linecache.del_item(&filename);
             if !stdout.trim().is_empty() {
                 text.push_str(&format!(
                     "output before the error:\n{}\n",

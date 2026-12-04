@@ -61,20 +61,6 @@ pub fn clear_interrupt(_py: Python<'_>) {
     }
 }
 
-/// Interrupts the job only if it is still the one running. The lock is held
-/// across the interrupt, so the main thread must never take running while
-/// holding the GIL (see set_running).
-fn interrupt_if_running(shared: &Shared, key: JobKey) {
-    let running = lock(&shared.running);
-    if *running == Some(key) {
-        raise_interrupt();
-    }
-}
-
-fn set_running(py: Python<'_>, shared: &Shared, key: Option<JobKey>) {
-    py.detach(|| *lock(&shared.running) = key);
-}
-
 pub struct Watchdog {
     done: crossbeam_channel::Sender<()>,
 }
@@ -97,7 +83,7 @@ pub fn watchdog(job: &Job, limit: Duration) -> Option<Watchdog> {
         .name("bmcp-watchdog".into())
         .spawn(move || {
             if wait.recv_timeout(limit) == Err(crossbeam_channel::RecvTimeoutError::Timeout) {
-                interrupt_if_running(&shared, key);
+                shared.interrupt(key, false);
             }
         })
         .ok()?;
@@ -137,55 +123,48 @@ pub fn cancelled() -> bool {
     handles().is_some_and(|(shared, _)| shared.cancel.load(Ordering::SeqCst))
 }
 
-pub fn make_interrupt(shared_slot: Arc<Mutex<Option<Arc<Shared>>>>) -> Box<dyn Fn() + Send + Sync> {
-    Box::new(move || {
-        let shared = lock(&shared_slot).clone();
-        if let Some(shared) = shared {
-            let key = *lock(&shared.running);
-            if let Some(key) = key {
-                interrupt_if_running(&shared, key);
-            }
-        }
-    })
-}
-
 pub fn run_job(py: Python<'_>, shared: &Shared, job: Job) {
     let key = JobKey {
         conn: job.conn.id,
         id: job.id,
     };
-    let result = if lock(&shared.cancelled).remove(&key) {
+    let began = py.detach(|| shared.begin(key, &job.conn));
+    let result = if !began {
         Err(Failure::new(
             FailKind::Cancelled,
             "cancelled before it started",
         ))
-    } else if job.conn.read_only && job.op.mutates() {
-        Err(Failure::new(
-            FailKind::Denied,
-            format!(
-                "'{}' modifies the scene and the server is in read-only mode.",
-                job.op.name()
-            ),
-        ))
     } else {
-        shared.cancel.store(false, Ordering::SeqCst);
-        if job.op.mutates() && !matches!(job.op, Op::File(_) | Op::Export(_) | Op::Render(_)) {
-            set_dirty(true);
-        }
-        set_running(py, shared, Some(key));
-        crate::prof::begin(job.queued.elapsed().as_secs_f64() * 1000.0);
-        let outcome = catch_unwind(AssertUnwindSafe(|| ops::dispatch(py, &job)));
-        crate::prof::mark("rest");
-        let timing = crate::prof::finish();
-        let outcome = outcome.map(|r| {
-            r.map(|mut reply| {
-                if let Some(t) = timing {
-                    reply.text.push_str(&format!("\n{t}\n"));
-                }
-                reply
+        let outcome = if matches!(job.op, Op::Shutdown) && !shared.headless {
+            Ok(Err(Failure::new(
+                FailKind::Denied,
+                "Only headless Blender can be shut down by the bridge.",
+            )
+            .into()))
+        } else if job.conn.read_only && job.op.mutates() {
+            Ok(Err(Failure::new(
+                FailKind::Denied,
+                format!(
+                    "'{}' modifies the scene and the server is in read-only mode.",
+                    job.op.name()
+                ),
+            )
+            .into()))
+        } else {
+            crate::prof::begin(job.queued.elapsed().as_secs_f64() * 1000.0);
+            let outcome = catch_unwind(AssertUnwindSafe(|| ops::dispatch(py, &job)));
+            crate::prof::mark("rest");
+            let timing = crate::prof::finish();
+            outcome.map(|r| {
+                r.map(|mut reply| {
+                    if let Some(t) = timing {
+                        reply.text.push_str(&format!("\n{t}\n"));
+                    }
+                    reply
+                })
             })
-        });
-        set_running(py, shared, None);
+        };
+        py.detach(|| shared.finish());
         clear_interrupt(py);
         match outcome {
             Ok(Ok(reply)) => Ok(reply),
@@ -203,7 +182,7 @@ pub fn run_job(py: Python<'_>, shared: &Shared, job: Job) {
             }
         }
     };
-    if matches!(job.op, Op::Shutdown) {
+    if result.is_ok() && matches!(job.op, Op::Shutdown) {
         shared.shutdown.store(true, Ordering::SeqCst);
     }
     let conn = job.conn.clone();

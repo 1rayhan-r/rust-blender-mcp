@@ -99,41 +99,51 @@ fn render<'py>(
     let mut text;
     if let Some([start, end, step]) = a.frames {
         let step = step.max(1);
-        let frames: Vec<i32> = (start..=end).step_by(step as usize).collect();
-        if frames.is_empty() {
+        if end < start {
             return Err(invalid("frames: end is before start"));
         }
+        let count = (i64::from(end) - i64::from(start)) / i64::from(step) + 1;
         let prefix = a
             .output
             .clone()
             .unwrap_or_else(|| temp("anim").trim_end_matches(".png").to_string() + "_");
+        saved.set(&render, "filepath", &prefix)?;
         let mut done = 0;
-        for (i, f) in frames.iter().enumerate() {
+        for f in (start..=end).step_by(step as usize) {
             if runtime::cancelled() {
                 break;
             }
-            scene.call_method1("frame_set", (*f,))?;
-            saved.set(&render, "filepath", format!("{prefix}{f:04}"))?;
-            op.call((), Some(&kwargs!(py, "write_still" => true)))?;
+            scene.call_method1("frame_set", (f,))?;
+            render.setattr("filepath", format!("{prefix}{f:04}"))?;
+            if !op
+                .call((), Some(&kwargs!(py, "write_still" => true)))?
+                .contains("FINISHED")?
+            {
+                break;
+            }
             done += 1;
             job.conn.progress(
                 job.id,
-                (i + 1) as f32 / frames.len() as f32,
-                format!("frame {f} ({}/{})", i + 1, frames.len()),
+                done as f32 / count as f32,
+                format!("frame {f} ({done}/{count})"),
             );
         }
         text = format!(
-            "Rendered {done} of {} frames at {w}x{h} with {engine} in {:.1} s to {prefix}####.",
-            frames.len(),
+            "Rendered {done} of {count} frames at {w}x{h} with {engine} in {:.1} s to {prefix}####.",
             started.elapsed().as_secs_f64()
         );
-        if done < frames.len() {
+        if done < count {
             text.push_str(" Cancelled before finishing.");
         }
     } else {
         let path = a.output.clone().unwrap_or_else(|| temp("render"));
         saved.set(&render, "filepath", &path)?;
-        op.call((), Some(&kwargs!(py, "write_still" => true)))?;
+        if !op
+            .call((), Some(&kwargs!(py, "write_still" => true)))?
+            .contains("FINISHED")?
+        {
+            return Err(invalid("Blender did not finish rendering the frame"));
+        }
         // Blender appends the extension when the path has none: report the file that exists.
         let written = [
             path.clone(),
