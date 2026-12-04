@@ -9,6 +9,7 @@ use crate::ops::util::{object_mode, select_only};
 use crate::px::{Obj, Px, Saved, bpy};
 use crate::{kwargs, lookup};
 use bmcp_proto::{BakeArgs, Blob, NodeSpec, Reply};
+use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use serde_json::{Map, json};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -304,11 +305,20 @@ fn bake<'py>(py: Python<'py>, a: &BakeArgs, saved: &mut Saved<'py>) -> OpResult 
         let format = img.string("file_format")?;
         let wrote: Result<(), OpErr> = (|| {
             img.setattr("file_format", "PNG")?;
-            img.call_method(
+            let saved = img.call_method(
                 "save",
                 (),
                 Some(&kwargs!(py, "filepath" => tmp.as_str(), "save_copy" => true)),
-            )?;
+            );
+            match saved {
+                // Blender 4.2 accepts a temporary filepath but has no save_copy argument.
+                Err(e) if e.is_instance_of::<PyTypeError>(py) => {
+                    img.call_method("save", (), Some(&kwargs!(py, "filepath" => tmp.as_str())))?;
+                }
+                result => {
+                    result?;
+                }
+            }
             Ok(())
         })();
         let _ = img.setattr("file_format", format);

@@ -30,6 +30,8 @@ Measured against [mcp-for-blender](https://github.com/ahujasid/mcp-for-blender) 
 
 ## Install
 
+Rust Blender MCP works best with the latest stable Blender release.
+
 ```sh
 npm install -g @el4cteo/rust-blender-mcp   # or: cargo install rust-blender-mcp
 rust-blender-mcp install                   # adds the extension to Blender
