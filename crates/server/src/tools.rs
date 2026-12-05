@@ -25,6 +25,8 @@ use rmcp::{
     tool_router,
 };
 use serde::Deserialize;
+use serde_json::{Value, json};
+use std::io::Cursor;
 use std::sync::Arc;
 
 const INSTRUCTIONS: &str = include_str!("instructions.md");
@@ -173,6 +175,7 @@ impl BlenderServer {
             Err(e) => return Ok(e),
         };
         let mut content = vec![ContentBlock::text(reply.text)];
+        let mut data = reply.data;
         let tiles: Vec<(String, Vec<u8>)> =
             reply.blobs.into_iter().map(|b| (b.name, b.bytes)).collect();
         if !tiles.is_empty() && max_side > 0 {
@@ -186,16 +189,29 @@ impl BlenderServer {
             .await
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
             match jpeg {
-                Ok(bytes) => content.push(ContentBlock::image(
-                    base64::engine::general_purpose::STANDARD.encode(bytes),
-                    "image/jpeg",
-                )),
+                Ok(bytes) => {
+                    if let Some(Value::Object(data)) = &mut data
+                        && let Ok((width, height)) = image::ImageReader::with_format(
+                            Cursor::new(&bytes),
+                            image::ImageFormat::Jpeg,
+                        )
+                        .into_dimensions()
+                    {
+                        data.insert("preview_size".into(), json!([width, height]));
+                    }
+                    content.push(ContentBlock::image(
+                        base64::engine::general_purpose::STANDARD.encode(bytes),
+                        "image/jpeg",
+                    ));
+                }
                 Err(e) => content.push(ContentBlock::text(format!(
                     "(could not encode the image: {e:#})"
                 ))),
             }
         }
-        Ok(CallToolResult::success(content))
+        let mut result = CallToolResult::success(content);
+        result.structured_content = data;
+        Ok(result)
     }
 
     async fn run(&self, op: Op) -> Result<CallToolResult, McpError> {
@@ -263,7 +279,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Final render with the scene's engine (or an override): a still or an animation, saved to disk, with a preview returned. For quick checks use look instead."
+        description = "Final render with the scene's engine (or an override): a still or an animation, saved to disk. Returns a preview and structured metadata about the canvas, region, last frame and detected still output. For quick checks use look."
     )]
     async fn render(
         &self,

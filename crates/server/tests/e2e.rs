@@ -22,6 +22,7 @@ struct Outcome {
     error: bool,
     text: String,
     images: usize,
+    data: Value,
 }
 
 impl Mcp {
@@ -108,6 +109,7 @@ impl Mcp {
                 .collect::<Vec<_>>()
                 .join("\n"),
             images: content.iter().filter(|c| c["type"] == "image").count(),
+            data: result["structuredContent"].clone(),
         }
     }
 
@@ -122,6 +124,58 @@ impl Drop for Mcp {
     fn drop(&mut self) {
         let _ = self.child.kill();
     }
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn render_reports_the_written_file_and_cropped_preview() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    mcp.ok(
+        "set",
+        json!({"target": "scene", "values": {
+            "render.image_settings.file_format": "BMP",
+            "render.image_settings.color_mode": "BW",
+            "render.use_border": true,
+            "render.use_crop_to_border": true,
+            "render.border_max_x": 0.5,
+            "render.border_max_y": 0.5
+        }}),
+    );
+
+    let requested =
+        std::env::temp_dir().join(format!("bmcp_e2e_render_{}.png", std::process::id()));
+    let written = requested.with_extension("bmp");
+    std::fs::write(&requested, b"pre-existing file").unwrap();
+    let out = mcp.ok(
+        "render",
+        json!({"engine": "CYCLES", "resolution": [96, 64], "samples": 1,
+               "preview_size": 96, "output": requested}),
+    );
+    assert_eq!(out.images, 1, "{}", out.text);
+    assert_eq!(out.data["canvas_size"], json!([96, 64]));
+    assert_eq!(out.data["preview_size"], json!([48, 32]));
+    assert_eq!(out.data["region"]["crop_to_region"], true);
+    assert_eq!(out.data["file_format"], "BMP");
+    let reported = std::path::Path::new(out.data["output"]["path"].as_str().unwrap());
+    assert_eq!(
+        reported.canonicalize().unwrap(),
+        written.canonicalize().unwrap()
+    );
+    let bytes = std::fs::read(&written).unwrap();
+    assert!(bytes.starts_with(b"BM"));
+    assert_eq!(out.data["output"]["size_bytes"], bytes.len());
+    assert_eq!(std::fs::read(&requested).unwrap(), b"pre-existing file");
+    std::fs::remove_file(&requested).unwrap();
+    std::fs::remove_file(&written).unwrap();
+
+    let settings = mcp.ok(
+        "exec",
+        json!({"code": "(C.scene.render.image_settings.file_format, C.scene.render.image_settings.color_mode)",
+               "read_only": true}),
+    );
+    assert!(settings.text.contains("('BMP', 'BW')"), "{}", settings.text);
+    mcp.ok("session", json!({"action": "close"}));
 }
 
 #[test]

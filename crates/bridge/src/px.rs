@@ -201,16 +201,11 @@ pub struct Saved<'py> {
 }
 
 impl<'py> Saved<'py> {
-    pub fn set<V: IntoPyObject<'py>>(
-        &mut self,
-        target: &Obj<'py>,
-        attr: &str,
-        value: V,
-    ) -> PyResult<()> {
+    fn previous_value(target: &Obj<'py>, attr: &str) -> PyResult<Obj<'py>> {
         let old = target.getattr(attr)?;
         // Vectors and similar are views onto the property: keep a detached
         // copy. Never copy anything else: on a datablock, copy() duplicates it.
-        let old = match old.type_name().as_str() {
+        Ok(match old.type_name().as_str() {
             "Vector" | "Color" | "Euler" | "Quaternion" | "Matrix" => old.call_method0("copy")?,
             "bpy_prop_array" => old
                 .py()
@@ -218,7 +213,23 @@ impl<'py> Saved<'py> {
                 .getattr("tuple")?
                 .call1((&old,))?,
             _ => old,
-        };
+        })
+    }
+
+    /// Remember a property that another RNA setter may change as a side effect.
+    pub fn remember(&mut self, target: &Obj<'py>, attr: &str) -> PyResult<()> {
+        let old = Self::previous_value(target, attr)?;
+        self.items.push((target.clone(), attr.to_string(), old));
+        Ok(())
+    }
+
+    pub fn set<V: IntoPyObject<'py>>(
+        &mut self,
+        target: &Obj<'py>,
+        attr: &str,
+        value: V,
+    ) -> PyResult<()> {
+        let old = Self::previous_value(target, attr)?;
         target.setattr(attr, value)?;
         self.items.push((target.clone(), attr.to_string(), old));
         Ok(())

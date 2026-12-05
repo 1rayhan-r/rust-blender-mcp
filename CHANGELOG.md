@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.3
+
+- Render previews work with output formats such as BMP and OpenEXR. Preview encoding restores the scene's output settings.
+- Render replies include structured canvas, crop, preview dimensions and frame metadata. Still renders report the resolved file path and size when the bridge observes a new or updated output.
+- Render calls restore the original frame and subframe. An animation that stops early reports how many frames finished.
+
 ## 0.2.2
 
 - The MCP sidebar in Blender shows the bridge status, client count, version and process ID. Copy the PID or open the setup guide from the panel.

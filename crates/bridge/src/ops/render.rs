@@ -1,14 +1,16 @@
 //! Final renders: a still or an animation, with progress and cancellation
 //! between frames.
 
-use crate::error::{OpResult, invalid};
+use crate::error::{OpResult, describe, invalid};
 use crate::px::{Obj, Px, Saved, bpy};
 use crate::transport::Job;
 use crate::{ctx, kwargs, lookup, runtime};
 use bmcp_proto::{Blob, RenderArgs, Reply};
 use pyo3::prelude::*;
+use serde_json::json;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 
@@ -16,15 +18,107 @@ pub fn run(py: Python<'_>, job: &Job, a: &RenderArgs) -> OpResult {
     let bpy = bpy(py)?;
     let scene = bpy.path("context.scene")?;
     let frame0 = scene.i("frame_current")?;
+    let subframe0 = scene.f("frame_subframe")?;
+    let frame_kwargs = kwargs!(py, "subframe" => subframe0);
     let mut saved = Saved::default();
     let ov = ctx::enter(py)?;
     let result = render(py, job, a, &scene, &mut saved);
     saved.restore();
-    if scene.i("frame_current").unwrap_or(frame0) != frame0 {
-        let _ = scene.call_method1("frame_set", (frame0,));
+    if scene.i("frame_current").unwrap_or(frame0) != frame0
+        || scene.f("frame_subframe").unwrap_or(subframe0) != subframe0
+    {
+        let _ = scene.call_method("frame_set", (frame0,), Some(&frame_kwargs));
     }
     ov.exit();
     result
+}
+
+fn set_png<'py>(render: &Obj<'py>, saved: &mut Saved<'py>) -> PyResult<()> {
+    let image = render.g("image_settings")?;
+    if image.string("file_format")? == "PNG" {
+        return Ok(());
+    }
+    // The format setter can change these properties. Restore them after
+    // restoring the original media type and format.
+    for attr in ["color_mode", "color_depth", "views_format"] {
+        saved.remember(&image, attr)?;
+    }
+    if let Ok(colorspace) = image.g("linear_colorspace_settings") {
+        saved.remember(&colorspace, "name")?;
+    }
+    saved.remember(&image, "file_format")?;
+    if image.hasattr("media_type")? {
+        saved.set(&image, "media_type", "IMAGE")?;
+    }
+    image.setattr("file_format", "PNG")
+}
+
+fn still_output_path(bpy: &Obj<'_>, render: &Obj<'_>, path: &str) -> PyResult<Option<PathBuf>> {
+    // Blender may expand templates or generate a different file for each
+    // view. Only report an exact path when we can resolve it.
+    if render.b("use_multiview")? || path.contains(['{', '}']) || path.ends_with(['/', '\\']) {
+        return Ok(None);
+    }
+    let absolute: String = bpy.path("path.abspath")?.call1((path,))?.extract()?;
+    let expected = render.string("file_extension")?;
+    let extension = Path::new(&absolute)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| format!(".{}", ext.to_ascii_lowercase()));
+    let resolved = match extension.as_deref() {
+        Some(ext)
+            if ext.eq_ignore_ascii_case(&expected)
+                || matches!(
+                    (expected.as_str(), ext),
+                    (".jpg", ".jpeg") | (".tif", ".tiff")
+                ) =>
+        {
+            PathBuf::from(absolute)
+        }
+        Some(ext) if bpy.path("path.extensions_image")?.contains(ext)? => {
+            Path::new(&absolute).with_extension(expected.trim_start_matches('.'))
+        }
+        _ => PathBuf::from(format!("{absolute}{expected}")),
+    };
+    Ok(std::path::absolute(resolved).ok())
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, SystemTime)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+fn preview<'py>(
+    bpy: &Obj<'py>,
+    scene: &Obj<'py>,
+    render: &Obj<'py>,
+    path: &str,
+) -> Result<Blob, String> {
+    let py = bpy.py();
+    let mut saved = Saved::default();
+    let written = (|| {
+        set_png(render, &mut saved)?;
+        bpy.path("data.images")?
+            .call_method1("get", ("Render Result",))?
+            .call_method(
+                "save_render",
+                (),
+                Some(&kwargs!(py, "filepath" => path, "scene" => scene)),
+            )
+    })();
+    saved.restore();
+    let bytes = written.map_err(|e| describe(py, &e)).and_then(|_| {
+        std::fs::read(path).map_err(|e| format!("could not read the PNG preview ({e})"))
+    });
+    let _ = std::fs::remove_file(path);
+    Ok(Blob {
+        name: "render".into(),
+        mime: "image/png".into(),
+        bytes: bytes?,
+    })
 }
 
 fn render<'py>(
@@ -68,7 +162,8 @@ fn render<'py>(
         }
         saved.set(scene, "camera", cam)?;
     }
-    if scene.g("camera")?.is_none() {
+    let camera = scene.g("camera")?;
+    if camera.is_none() {
         return Err(invalid("the scene has no camera to render from"));
     }
     if let Some(f) = a.frame {
@@ -82,11 +177,8 @@ fn render<'py>(
             .to_string_lossy()
             .replace('\\', "/")
     };
-    let own_output = a.output.is_none();
-    if own_output {
-        let image = render.g("image_settings")?;
-        saved.try_set(&image, "media_type", "IMAGE");
-        saved.set(&image, "file_format", "PNG")?;
+    if a.output.is_none() {
+        set_png(&render, saved)?;
     }
     saved.set(&render, "use_file_extension", true)?;
     let op = bpy.path("ops.render.render")?;
@@ -96,7 +188,26 @@ fn render<'py>(
         render.i("resolution_y")? * render.i("resolution_percentage")? / 100,
     );
 
+    let region = if render.b("use_border")? {
+        Some(json!({
+            "min": [render.f("border_min_x")?, render.f("border_min_y")?],
+            "max": [render.f("border_max_x")?, render.f("border_max_y")?],
+            "origin": "bottom_left",
+            "units": "normalized",
+            "crop_to_region": render.b("use_crop_to_border")?,
+        }))
+    } else {
+        None
+    };
+    let mut data = json!({
+        "engine": engine,
+        "camera": camera.string("name")?,
+        "canvas_size": [w, h],
+        "region": region,
+        "file_format": render.path("image_settings.file_format")?.extract::<String>()?,
+    });
     let mut text;
+    let mut last_frame = None;
     if let Some([start, end, step]) = a.frames {
         let step = step.max(1);
         if end < start {
@@ -122,6 +233,7 @@ fn render<'py>(
                 break;
             }
             done += 1;
+            last_frame = Some(f);
             job.conn.progress(
                 job.id,
                 done as f32 / count as f32,
@@ -129,67 +241,61 @@ fn render<'py>(
             );
         }
         text = format!(
-            "Rendered {done} of {count} frames at {w}x{h} with {engine} in {:.1} s to {prefix}####.",
+            "Rendered {done} of {count} frames with a {w}x{h} canvas using {engine} in {:.1} s to {prefix}####.",
             started.elapsed().as_secs_f64()
         );
         if done < count {
-            text.push_str(" Cancelled before finishing.");
+            text.push_str(" Rendering stopped before all frames finished.");
         }
+        data["frames_requested"] = json!(count);
+        data["frames_rendered"] = json!(done);
+        data["output_prefix"] = json!(prefix);
     } else {
         let path = a.output.clone().unwrap_or_else(|| temp("render"));
         saved.set(&render, "filepath", &path)?;
+        let expected = still_output_path(&bpy, &render, &path)?;
+        let before = expected.as_deref().and_then(file_stamp);
+        let frame = scene.g("frame_current")?.extract::<i32>()?;
         if !op
             .call((), Some(&kwargs!(py, "write_still" => true)))?
             .contains("FINISHED")?
         {
             return Err(invalid("Blender did not finish rendering the frame"));
         }
-        // Blender appends the extension when the path has none: report the file that exists.
-        let written = [
-            path.clone(),
-            format!("{path}.png"),
-            format!("{path}.jpg"),
-            format!("{path}.exr"),
-        ]
-        .into_iter()
-        .find(|p| std::path::Path::new(p).is_file())
-        .unwrap_or(path);
+        last_frame = Some(frame);
         text = format!(
-            "Rendered frame {} at {w}x{h} with {engine} in {:.1} s. Saved to {written}.",
-            scene.i("frame_current")?,
+            "Rendered frame {frame} with a {w}x{h} canvas using {engine} in {:.1} s.",
             started.elapsed().as_secs_f64()
         );
+        data["requested_output"] = json!(path);
+        data["output"] = match expected
+            .as_deref()
+            .and_then(|path| file_stamp(path).map(|stamp| (path, stamp)))
+        {
+            Some((path, after)) if Some(after) != before => {
+                let written = path.display().to_string();
+                text.push_str(&format!(" Saved to {written}."));
+                json!({"path": written, "size_bytes": after.0})
+            }
+            _ => {
+                text.push_str(&format!(" Could not confirm a new output file for {path}."));
+                serde_json::Value::Null
+            }
+        };
     }
 
+    data["last_frame"] = json!(last_frame);
+    data["elapsed_s"] = json!(started.elapsed().as_secs_f64());
     let mut blobs = Vec::new();
-    if a.preview_size != Some(0) {
-        // Save a PNG copy of the result whatever the scene's output format is.
-        let preview = temp("preview");
-        let saved_ok = bpy
-            .path("data.images")?
-            .call_method1("get", ("Render Result",))
-            .and_then(|img| {
-                img.call_method(
-                    "save_render",
-                    (),
-                    Some(&kwargs!(py, "filepath" => &preview)),
-                )
-            })
-            .is_ok();
-        if saved_ok {
-            if let Ok(bytes) = std::fs::read(&preview) {
-                blobs.push(Blob {
-                    name: "render".into(),
-                    mime: "image/png".into(),
-                    bytes,
-                });
-            }
-            let _ = std::fs::remove_file(&preview);
+    if a.preview_size != Some(0) && last_frame.is_some() && !runtime::cancelled() {
+        match preview(&bpy, scene, &render, &temp("preview")) {
+            Ok(blob) => blobs.push(blob),
+            Err(error) => text.push_str(&format!(" Preview unavailable: {error}.")),
         }
     }
     Ok(Reply {
         text,
-        data: None,
+        data: Some(data),
         blobs,
     })
 }
