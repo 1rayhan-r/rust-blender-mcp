@@ -347,7 +347,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Final render with the scene's engine (or an override): blocking still/animation (action=run, default), or non-blocking background worker from a checkpoint snapshot (action=start -> status -> image with optional normalized crop, or cancel). action=settings reads the effective render configuration (fields picks groups: engine, device, frame, resolution, region, output, sampling, denoise, light_paths, color, passes) and warns about conflicts such as GPU without a compute device; action=configure sets typed fields (engine, device, resolution, percentage, camera, samples, denoise, adaptive_threshold, time_limit, max_bounces, film_transparent, region, view_transform, exposure, frames, output) and any raw scene path in settings as one undo step, then returns what changed, what the engine cannot take, warnings and the effective result. For quick checks use look."
+        description = "Final render with the scene's engine (or an override): blocking still or animation (action=run, default), or a background worker from a checkpoint (start, then status and image with an optional crop, or cancel). settings reads the effective configuration (fields picks groups) and warns about conflicts such as GPU without a compute device; configure applies the typed fields and raw scene paths in `settings` as one undo step, returning the changes, what the engine cannot take, warnings and the effective result. For quick checks use look."
     )]
     async fn render(
         &self,

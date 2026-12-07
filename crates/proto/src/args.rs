@@ -428,8 +428,8 @@ pub struct RenderArgs {
     /// Longer side of the image returned to you (default 1024, 0 = none).
     #[serde(default)]
     pub preview_size: Option<u32>,
-    /// settings: groups to return, any of engine, device, frame, resolution,
-    /// region, output, sampling, denoise, light_paths, color, passes. Default: all.
+    /// settings: groups to return (engine, device, frame, resolution, region,
+    /// output, sampling, denoise, light_paths, color, passes). Default: all.
     #[serde(default)]
     pub fields: Option<Vec<String>>,
     /// configure: CPU or GPU (Cycles).
@@ -454,7 +454,7 @@ pub struct RenderArgs {
     #[serde(default)]
     pub film_transparent: Option<bool>,
     /// configure: render only this normalized rectangle [x0, y0, x1, y1]
-    /// (top-left origin); [0, 0, 1, 1] clears the region.
+    /// from the top-left; [0, 0, 1, 1] clears it.
     #[serde(default)]
     pub region: Option<[f32; 4]>,
     /// configure: colour management view transform, e.g. AgX, Filmic, Standard.
@@ -463,9 +463,8 @@ pub struct RenderArgs {
     /// configure: exposure in EV.
     #[serde(default)]
     pub exposure: Option<f32>,
-    /// configure: any other scene property by path from the scene, e.g.
-    /// {"cycles.use_adaptive_sampling": true, "render.use_motion_blur": false}.
-    /// Wrong names or values come back with the valid ones.
+    /// configure: any other scene property by path, e.g.
+    /// {"render.use_motion_blur": false}.
     #[serde(default)]
     pub settings: Option<Map<String, Value>>,
 }
