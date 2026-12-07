@@ -26,7 +26,7 @@ use crate::error::{OpErr, OpResult};
 use crate::px::{Px, bpy};
 use crate::transport::Job;
 use crate::{ctx, prof, runtime, snapshot};
-use bmcp_proto::{AnimateAction, MaterialAction, NodesAction, Op, Reply};
+use bmcp_proto::{AnimateAction, NodesAction, Op, Reply};
 use pyo3::prelude::*;
 
 /// Runs a scene-changing operation as one undo step, rolls it back if it
@@ -99,9 +99,9 @@ fn undo_label(op: &Op) -> Option<&'static str> {
         Op::Object(_) => "object",
         Op::Set(_) => "set",
         Op::Modifier(a) if !matches!(a.action, bmcp_proto::ModifierAction::List) => "modifier",
-        Op::Material(a) if !matches!(a.action, MaterialAction::List) => "material",
+        Op::Material(_) if op.mutates() => "material",
         Op::MeshEdit(_) => "mesh_edit",
-        Op::Uv(_) => "uv",
+        Op::Uv(_) if op.mutates() => "uv",
         Op::Bake(_) => "bake",
         Op::Animate(a) if !matches!(a.action, AnimateAction::Get) => "animate",
         Op::Stage(_) => "stage",

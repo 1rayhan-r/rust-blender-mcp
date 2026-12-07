@@ -79,15 +79,15 @@ impl Op {
                 false
             }
             Op::MeshGet(_) | Op::Check(_) | Op::Measure(_) => false,
-            Op::Material(a) => !matches!(a.action, MaterialAction::List),
+            Op::Material(a) => match a.action {
+                MaterialAction::List => false,
+                MaterialAction::Textures => !matches!(a.mode.as_deref(), None | Some("list")),
+                _ => true,
+            },
+            Op::Uv(a) => a.method != UvMethod::Audit,
             Op::Animate(a) => !matches!(a.action, AnimateAction::Get),
             Op::Modifier(a) => !matches!(a.action, ModifierAction::List),
-            Op::Object(_)
-            | Op::Set(_)
-            | Op::MeshEdit(_)
-            | Op::Uv(_)
-            | Op::Bake(_)
-            | Op::Stage(_) => true,
+            Op::Object(_) | Op::Set(_) | Op::MeshEdit(_) | Op::Bake(_) | Op::Stage(_) => true,
             Op::Exec(a) => !a.read_only,
             Op::Nodes(a) => matches!(a.action, NodesAction::Apply),
             Op::File(a) => match a.action {
@@ -843,6 +843,12 @@ pub enum MaterialAction {
     Assign,
     /// All materials with their main values and users.
     List,
+    /// Swap material `name` for `replace_with` in every slot of `objects`
+    /// (default: every object in the scene), keeping slot indices.
+    Replace,
+    /// Image datablocks: `mode` list (default, read-only), pack, unpack or
+    /// set_colorspace, on `images` (names or globs; default all).
+    Textures,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -881,6 +887,33 @@ pub struct MaterialArgs {
     /// Material slot to fill. Default: replace all slots.
     #[serde(default)]
     pub slot: Option<usize>,
+    /// For set: texture tiling [u, v] on the Mapping node that feeds every
+    /// image texture of the material (created when missing).
+    #[serde(default)]
+    pub uv_scale: Option<[f64; 2]>,
+    /// For set: texture offset [u, v] on the same Mapping node.
+    #[serde(default)]
+    pub uv_offset: Option<[f64; 2]>,
+    /// For set: texture rotation in degrees on the same Mapping node.
+    #[serde(default)]
+    pub uv_rotation: Option<f64>,
+    /// For set: what to do when a value targets an input already driven by a
+    /// link (a texture or node). "warn" (default) sets the hidden value and
+    /// says so, "error" refuses, "unlink" removes the link and sets it.
+    #[serde(default)]
+    pub linked_policy: Option<String>,
+    /// For replace: the material that takes the place of `name`.
+    #[serde(default)]
+    pub replace_with: Option<String>,
+    /// For textures: list (default), pack, unpack or set_colorspace.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// For textures: image names or globs. Default: every image.
+    #[serde(default)]
+    pub images: Vec<String>,
+    /// For textures set_colorspace: e.g. "sRGB" or "Non-Color".
+    #[serde(default)]
+    pub colorspace: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -972,6 +1005,17 @@ pub enum UvMethod {
     Lightmap,
     /// Keep the islands, only repack them into 0-1.
     Pack,
+    /// Flat projection along `axis`; with `physical_scale` one UV tile
+    /// covers that many metres, else the result fits 0-1.
+    Planar,
+    /// Scale, rotate and offset the existing UVs without unwrapping again.
+    Transform,
+    /// Copy the UV layout from the `source` object onto the objects
+    /// (nearest face, interpolated).
+    Transfer,
+    /// Read-only report: UV layers, coverage, degenerate faces, islands
+    /// outside 0-1, custom normals.
+    Audit,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -991,6 +1035,29 @@ pub struct UvArgs {
     /// UV layer to write, created if missing. Default: the active layer.
     #[serde(default)]
     pub layer: Option<String>,
+    /// For planar: x, y, z, auto (default: the axis the faces mostly face)
+    /// or normal (perpendicular to the average face normal).
+    #[serde(default)]
+    pub axis: Option<String>,
+    /// For planar: metres covered by one UV tile [u, v], so textures keep a
+    /// real-world size across objects.
+    #[serde(default)]
+    pub physical_scale: Option<[f64; 2]>,
+    /// For transform: scale [u, v] about `pivot`.
+    #[serde(default)]
+    pub scale: Option<[f64; 2]>,
+    /// For transform: offset [u, v] added after scaling and rotation.
+    #[serde(default)]
+    pub offset: Option<[f64; 2]>,
+    /// For transform: rotation in degrees (counter-clockwise) about `pivot`.
+    #[serde(default)]
+    pub rotation: Option<f64>,
+    /// For transform: centre of scale and rotation (default [0.5, 0.5]).
+    #[serde(default)]
+    pub pivot: Option<[f64; 2]>,
+    /// For transfer: the object whose UVs are copied.
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1454,5 +1521,20 @@ mod tests {
         a.dry_run = false;
         a.steps = vec![step("nope", json!({}))];
         assert!(Op::Batch(a).mutates());
+    }
+
+    #[test]
+    fn texture_listing_and_uv_audit_are_read_only() {
+        let material = |v: Value| Op::Material(serde_json::from_value(v).unwrap());
+        assert!(!material(serde_json::json!({"action": "list"})).mutates());
+        assert!(!material(serde_json::json!({"action": "textures"})).mutates());
+        assert!(!material(serde_json::json!({"action": "textures", "mode": "list"})).mutates());
+        assert!(material(serde_json::json!({"action": "textures", "mode": "pack"})).mutates());
+        assert!(material(serde_json::json!({"action": "replace"})).mutates());
+        assert!(material(serde_json::json!({"name": "M"})).mutates());
+        let uv = |v: Value| Op::Uv(serde_json::from_value(v).unwrap());
+        assert!(!uv(serde_json::json!({"objects": ["A"], "method": "audit"})).mutates());
+        assert!(uv(serde_json::json!({"objects": ["A"], "method": "transform"})).mutates());
+        assert!(uv(serde_json::json!({"objects": ["A"]})).mutates());
     }
 }
