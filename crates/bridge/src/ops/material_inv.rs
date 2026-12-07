@@ -609,9 +609,10 @@ fn unkept(old: &Obj<'_>, swap: &Swap<'_>) -> PyResult<Option<&'static str>> {
         return Ok(None);
     }
     let distance = old.g("inputs")?.get_item("Distance")?;
-    let set = old.b("invert")?
-        || distance.b("is_linked")?
-        || (distance.f("default_value")? - 1.0).abs() > 1e-6;
+    // The node's own default is 1.0 up to Blender 4.x and 0.001 from 5.0.
+    let value = distance.f("default_value")?;
+    let default = [1.0, 0.001].iter().any(|d| (value - d).abs() < 1e-6);
+    let set = old.b("invert")? || distance.b("is_linked")? || !default;
     Ok(set
         .then_some("its Bump node has Distance or Invert set, which a Normal Map node cannot keep"))
 }
