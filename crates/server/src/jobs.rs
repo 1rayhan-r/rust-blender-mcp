@@ -9,6 +9,7 @@
 use crate::sessions::find_blender;
 use anyhow::{Context, bail};
 use bmcp_proto::RenderArgs;
+use bmcp_proto::files;
 use bmcp_proto::render::sample_progress;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -61,8 +62,16 @@ pub struct Cell {
     pub bytes: Option<u64>,
     pub sha256: Option<String>,
     pub elapsed_s: Option<f64>,
-    /// Fraction of the render done while running, from `Sample n/N`.
+    /// Fraction of the cell done while running: `Sample n/N`, and for an
+    /// animation the frames finished before the one rendering.
     pub fraction: f64,
+    /// Fraction of the frame rendering now, from `Sample n/N`.
+    sample: f64,
+    /// Frames finished and in all, for an animation.
+    pub frames_done: Option<u64>,
+    pub frames_total: Option<u64>,
+    /// What could not be done as asked (a pass the render result lacks).
+    pub warnings: Vec<String>,
     /// Pass PNGs, passes EXR and exposure variants written next to the output.
     pub files: Vec<Value>,
     /// A PNG of the beauty when the output itself is EXR or TIFF.
@@ -78,8 +87,21 @@ impl Cell {
         )
     }
 
+    /// The fraction of the cell done, from what the worker last said.
+    fn compose(&self) -> f64 {
+        if self.finished() {
+            return 1.0;
+        }
+        match self.frames_total {
+            Some(total) if total > 0 => {
+                ((self.frames_done.unwrap_or(0) as f64 + self.sample) / total as f64).min(1.0)
+            }
+            _ => self.sample,
+        }
+    }
+
     fn to_json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "camera": self.camera,
             "viewpoint": self.viewpoint,
             "state": self.state,
@@ -89,7 +111,14 @@ impl Cell {
             "elapsed_s": self.elapsed_s,
             "files": self.files,
             "error": self.error,
-        })
+        });
+        if let Some(total) = self.frames_total {
+            v["frames"] = json!({"done": self.frames_done.unwrap_or(0), "total": total});
+        }
+        if !self.warnings.is_empty() {
+            v["warnings"] = json!(self.warnings);
+        }
+        v
     }
 }
 
@@ -112,6 +141,13 @@ pub struct JobRecord {
     pub error: Option<String>,
     /// The worker's final reply data (legend, light groups, ...).
     pub result: Option<Value>,
+    /// The animation's [start, end, step], to find its first frame.
+    pub frames: Option<[i32; 3]>,
+    /// The worker's last progress message.
+    pub message: Option<String>,
+    /// What could not be done as asked: passes this Blender lacks, an
+    /// unknown amount of free space, an unreadable BMCP_MIN_FREE_GB.
+    pub warnings: Vec<String>,
     cancel_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -164,6 +200,13 @@ impl JobRecord {
             "output_dir": self.output_dir,
             "error": self.error,
         });
+        if let Some(m) = &self.message {
+            v["progress"]["message"] = json!(m);
+        }
+        let warnings = self.all_warnings();
+        if !warnings.is_empty() {
+            v["warnings"] = json!(warnings);
+        }
         if let Some(result) = &self.result {
             for key in [
                 "legend",
@@ -180,6 +223,24 @@ impl JobRecord {
         v
     }
 
+    /// The job's warnings and those of its cells, without repeats.
+    fn all_warnings(&self) -> Vec<String> {
+        let mut all = self.warnings.clone();
+        for c in &self.cells {
+            for w in &c.warnings {
+                let w = if self.cells.len() > 1 {
+                    format!("{}: {w}", c.camera)
+                } else {
+                    w.clone()
+                };
+                if !all.contains(&w) {
+                    all.push(w);
+                }
+            }
+        }
+        all
+    }
+
     /// Reads one line of worker output. Returns false when it is plain log.
     fn apply_line(&mut self, line: &str) -> bool {
         // Other output on the same pipe can precede an event on its line.
@@ -192,7 +253,8 @@ impl JobRecord {
         if let Some((n, total)) = sample_progress(line)
             && let Some(cell) = self.cells.iter_mut().find(|c| c.state == "running")
         {
-            cell.fraction = n as f64 / total as f64;
+            cell.sample = n as f64 / total as f64;
+            cell.fraction = cell.compose();
         }
         false
     }
@@ -228,7 +290,39 @@ impl JobRecord {
                 if let Some(err) = e["error"].as_str() {
                     cell.error = Some(err.to_string());
                 }
-                cell.fraction = if cell.finished() { 1.0 } else { 0.0 };
+                if let Some(w) = e["warnings"].as_array() {
+                    cell.warnings = w
+                        .iter()
+                        .filter_map(|w| w.as_str().map(String::from))
+                        .collect();
+                }
+                if let (Some(done), Some(total)) =
+                    (e["frames_done"].as_u64(), e["frames_total"].as_u64())
+                {
+                    // The next frame starts over from its first sample.
+                    if cell.frames_done != Some(done) {
+                        cell.sample = 0.0;
+                    }
+                    cell.frames_done = Some(done);
+                    cell.frames_total = Some(total);
+                }
+                if cell.finished() {
+                    cell.sample = 0.0;
+                }
+                cell.fraction = cell.compose();
+            }
+            Some("progress") => {
+                if let Some(m) = e["message"].as_str() {
+                    self.message = Some(m.to_string());
+                }
+                // A single cell without frame counts is the whole job.
+                let fraction = e["fraction"].as_f64().unwrap_or(0.0).clamp(0.0, 1.0);
+                if let [cell] = self.cells.as_mut_slice()
+                    && cell.state == "running"
+                    && cell.frames_total.is_none()
+                {
+                    cell.fraction = cell.fraction.max(fraction);
+                }
             }
             Some("done") => self.result = Some(e["data"].clone()),
             Some("error") => self.error = e["message"].as_str().map(String::from),
@@ -285,27 +379,70 @@ fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
-/// `start` admission: enough free space where the outputs go.
-pub fn admit(free_bytes: Option<u64>, min_gb: f64, path: &str) -> Result<(), String> {
+/// `start` admission: enough free space where the outputs go. `extra` is
+/// what the job itself needs besides the minimum (its checkpoint). Unknown
+/// free space does not stop the job but is said: Ok carries the warning.
+pub fn admit(
+    free_bytes: Option<u64>,
+    min_gb: f64,
+    extra: u64,
+    path: &str,
+) -> Result<Option<String>, String> {
     let Some(free) = free_bytes else {
-        return Ok(());
+        return Ok(Some(format!(
+            "could not measure the free space at {path}; the {min_gb} GB minimum ({MIN_FREE_ENV}) was not checked"
+        )));
     };
-    let free_gb = free as f64 / 1e9;
-    if free_gb < min_gb {
+    let need = min_gb * 1e9 + extra as f64;
+    if (free as f64) < need {
         return Err(format!(
-            "Refusing to start: {free_gb:.2} GB free on the file system of {path}, below the {min_gb} GB minimum ({MIN_FREE_ENV}). Free some space or write the output elsewhere."
+            "Refusing to start: {:.2} GB free on the file system of {path}, below the {min_gb} GB minimum ({MIN_FREE_ENV}){}. Free some space or write the output elsewhere.",
+            free as f64 / 1e9,
+            if extra > 0 {
+                format!(" plus {:.2} GB for the checkpoint", extra as f64 / 1e9)
+            } else {
+                String::new()
+            }
         ));
     }
-    Ok(())
+    Ok(None)
 }
 
-/// The minimum free space from the environment.
-pub fn min_free_gb() -> f64 {
-    std::env::var(MIN_FREE_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .unwrap_or(DEFAULT_MIN_FREE_GB)
+/// The minimum free space from a BMCP_MIN_FREE_GB value, and a warning when
+/// the value is set but is not a number of GB (the default applies then).
+pub fn parse_min_free_gb(value: Option<&str>) -> (f64, Option<String>) {
+    let Some(raw) = value else {
+        return (DEFAULT_MIN_FREE_GB, None);
+    };
+    match raw.trim().parse::<f64>() {
+        Ok(v) if v.is_finite() && v >= 0.0 => (v, None),
+        _ => (
+            DEFAULT_MIN_FREE_GB,
+            Some(format!(
+                "{MIN_FREE_ENV}='{raw}' is not a number of GB (0 or more); using {DEFAULT_MIN_FREE_GB} GB"
+            )),
+        ),
+    }
+}
+
+/// The minimum free space from the environment, and a warning about a
+/// value that cannot be used.
+pub fn min_free_gb() -> (f64, Option<String>) {
+    parse_min_free_gb(std::env::var(MIN_FREE_ENV).ok().as_deref())
+}
+
+/// The Python a worker runs: loads this server's own bridge file by path
+/// (not a `bmcp_bridge` an add-on or sys.path might offer instead), checks
+/// that it is this version, and renders.
+fn worker_script(module_dir: &Path, args_lit: &str, preview_lit: &str) -> anyhow::Result<String> {
+    let file = module_dir.join(crate::sessions::module_file_name());
+    let file_lit = serde_json::to_string(&file.to_string_lossy())?;
+    let version_lit = serde_json::to_string(env!("CARGO_PKG_VERSION"))?;
+    let module_lit = serde_json::to_string(crate::sessions::BRIDGE_MODULE)?;
+    Ok(format!(
+        "import sys, importlib.util as u; s = u.spec_from_file_location({module_lit}, {file_lit}); m = u.module_from_spec(s); sys.modules[{module_lit}] = m; s.loader.exec_module(m); assert m.__version__ == {version_lit}, 'the bridge is version ' + m.__version__ + ', not {version}'; m.render_job({args_lit}, {preview_lit})",
+        version = env!("CARGO_PKG_VERSION")
+    ))
 }
 
 /// Deletes the checkpoint of a job that never got as far as a running worker.
@@ -315,6 +452,17 @@ impl Drop for CheckpointGuard {
     fn drop(&mut self) {
         if let Some(path) = self.0.take() {
             let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Removes the (still empty) preview directory of a job that never started.
+struct PreviewDirGuard(Option<PathBuf>);
+
+impl Drop for PreviewDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir(dir);
         }
     }
 }
@@ -363,16 +511,13 @@ impl RenderJobs {
         }
         let preview_dir = std::env::temp_dir().join(format!("bmcp_{id}_previews"));
         std::fs::create_dir_all(&preview_dir)?;
+        let mut preview_guard = PreviewDirGuard(Some(preview_dir.clone()));
         let mut run = a.clone();
         run.action = bmcp_proto::RenderAction::Run;
         run.preview_size = Some(0);
         let args_lit = serde_json::to_string(&serde_json::to_string(&run)?)?;
-        let dir_lit = serde_json::to_string(&module_dir.to_string_lossy())?;
         let preview_lit = serde_json::to_string(&preview_dir.to_string_lossy().replace('\\', "/"))?;
-        let module = crate::sessions::BRIDGE_MODULE;
-        let script = format!(
-            "import sys; sys.path.insert(0, {dir_lit}); import {module}; {module}.render_job({args_lit}, {preview_lit})"
-        );
+        let script = worker_script(&module_dir, &args_lit, &preview_lit)?;
 
         let mut cmd = tokio::process::Command::new(&blender);
         cmd.arg("--background");
@@ -393,6 +538,7 @@ impl RenderJobs {
             .with_context(|| format!("spawning background render worker {}", blender.display()))?;
         // From here the supervisor task deletes the checkpoint when the worker ends.
         checkpoint_guard.0 = None;
+        preview_guard.0 = None;
 
         let cells: Vec<Cell> = plan["cells"]
             .as_array()
@@ -413,6 +559,16 @@ impl RenderJobs {
         let rec = JobRecord {
             id: id.clone(),
             state: JobState::Running,
+            frames: a.frames,
+            message: None,
+            warnings: plan["warnings"]
+                .as_array()
+                .map(|w| {
+                    w.iter()
+                        .filter_map(|w| w.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
             output: match (&output_dir, cells.as_slice()) {
                 (Some(d), _) => PathBuf::from(d),
                 (None, [one]) => one.output.as_deref().map(PathBuf::from).unwrap_or(output),
@@ -442,6 +598,12 @@ impl RenderJobs {
         let jobs = Arc::clone(self);
         let job_id = id.clone();
         let preview_dir = preview_dir.clone();
+        let planned_outputs: Vec<String> = initial["cells"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["output"].as_str().map(String::from))
+            .collect();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         tokio::spawn(async move {
@@ -496,8 +658,6 @@ impl RenderJobs {
                 let _ = h.await;
             }
             let _ = std::fs::remove_file(&checkpoint);
-            // Only the previews of EXR/TIFF outputs stay.
-            let _ = std::fs::remove_dir(&preview_dir);
 
             let mut map = jobs.jobs.lock().unwrap();
             if let Some(job) = map.get_mut(&job_id) {
@@ -507,7 +667,25 @@ impl RenderJobs {
                 // A cancel that raced the worker's exit still counts.
                 let cancelled = cancelled || job.state == JobState::Cancelled;
                 job.finish(cancelled, status.is_some_and(|s| s.success()));
+                // A killed or failed worker leaves temporary files and
+                // previews of cells that did not finish.
+                if job.state != JobState::Succeeded {
+                    for output in &planned_outputs {
+                        files::remove_parts(output);
+                    }
+                }
+                for cell in &mut job.cells {
+                    if !matches!(cell.state.as_str(), "succeeded" | "skipped")
+                        && let Some(p) = cell.preview.take()
+                    {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
             }
+            drop(map);
+            // The previews of EXR/TIFF outputs that finished stay: an empty
+            // directory goes.
+            let _ = std::fs::remove_dir(&preview_dir);
         });
 
         Ok(initial)
@@ -709,7 +887,18 @@ impl RenderJobs {
                 )
             }
             None => {
-                let out = PathBuf::from(cell.output.as_deref().unwrap_or_default());
+                let planned = cell.output.as_deref().unwrap_or_default();
+                // An animation's output is a pattern: its first frame is shown.
+                let out = if planned.ends_with("####") {
+                    files::first_frame_on_disk(planned, job.frames).with_context(|| {
+                        format!(
+                            "cell {} of render job '{job_id}' has no frame on disk at {planned}",
+                            cell.camera
+                        )
+                    })?
+                } else {
+                    PathBuf::from(planned)
+                };
                 let decodable = out.extension().and_then(|e| e.to_str()).is_some_and(|e| {
                     matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg")
                 });
@@ -723,7 +912,13 @@ impl RenderJobs {
                     ),
                 };
                 data["source"] = json!(out.to_string_lossy());
-                (shown, cell.sha256.clone())
+                // The hash of a frame is not the cell's (a pattern has none).
+                let sha = if planned.ends_with("####") {
+                    None
+                } else {
+                    cell.sha256.clone()
+                };
+                (shown, sha)
             }
         };
         if !path.is_file() {
@@ -751,6 +946,9 @@ mod tests {
             size_bytes: None,
             exit_code: None,
             log_tail: Vec::new(),
+            frames: None,
+            message: None,
+            warnings: Vec::new(),
             cells: cells
                 .iter()
                 .map(|c| Cell {
@@ -850,18 +1048,159 @@ mod tests {
 
     #[test]
     fn admission_needs_free_space() {
-        assert!(admit(Some(3_000_000_000), 2.0, "/out").is_ok());
-        let e = admit(Some(1_500_000_000), 2.0, "/out").unwrap_err();
+        assert_eq!(admit(Some(3_000_000_000), 2.0, 0, "/out"), Ok(None));
+        let e = admit(Some(1_500_000_000), 2.0, 0, "/out").unwrap_err();
         assert!(
             e.contains("1.50 GB free") && e.contains("BMCP_MIN_FREE_GB") && e.contains("/out"),
             "{e}"
         );
-        assert!(admit(Some(9_000_000_000), 10.0, "/data").is_err());
-        assert!(
-            admit(None, 10.0, "/unknown").is_ok(),
-            "unknown free space does not block"
+        assert!(admit(Some(9_000_000_000), 10.0, 0, "/data").is_err());
+        assert_eq!(admit(Some(0), 0.0, 0, "/x"), Ok(None));
+        // The checkpoint is part of what the job needs.
+        assert!(admit(Some(2_500_000_000), 2.0, 400_000_000, "/o").is_ok());
+        let e = admit(Some(2_300_000_000), 2.0, 400_000_000, "/o").unwrap_err();
+        assert!(e.contains("0.40 GB for the checkpoint"), "{e}");
+        // Free space that cannot be measured is said, not assumed fine.
+        let w = admit(None, 10.0, 0, "/unknown").unwrap().unwrap();
+        assert!(w.contains("/unknown") && w.contains("not checked"), "{w}");
+    }
+
+    #[test]
+    fn an_unusable_minimum_free_space_warns() {
+        assert_eq!(parse_min_free_gb(None), (DEFAULT_MIN_FREE_GB, None));
+        assert_eq!(parse_min_free_gb(Some(" 0.5 ")), (0.5, None));
+        assert_eq!(parse_min_free_gb(Some("0")), (0.0, None));
+        for bad in ["two", "-1", "NaN", "inf", ""] {
+            let (v, w) = parse_min_free_gb(Some(bad));
+            assert_eq!(v, DEFAULT_MIN_FREE_GB, "{bad}");
+            let w = w.unwrap_or_else(|| panic!("no warning for '{bad}'"));
+            assert!(
+                w.contains(MIN_FREE_ENV) && w.contains(&format!("'{bad}'")),
+                "{w}"
+            );
+        }
+    }
+
+    #[test]
+    fn animation_progress_counts_frames_and_samples() {
+        let mut j = job(&["Cam"]);
+        j.apply_line(r#"BMCP_EVENT {"event":"cell","index":0,"state":"running"}"#);
+        // Before the first frame finishes, the samples of frame 1 count.
+        j.apply_line(r#"BMCP_EVENT {"event":"progress","fraction":0.0,"message":"frame 1"}"#);
+        j.apply_line(
+            r#"BMCP_EVENT {"event":"cell","index":0,"state":"running","frames_done":0,"frames_total":4}"#,
         );
-        assert!(admit(Some(0), 0.0, "/x").is_ok());
+        j.apply_line("Fra: 1 | Mem: 3M | Sample 32/64");
+        assert_eq!(j.cells[0].fraction, 0.125);
+        j.apply_line(
+            r#"BMCP_EVENT {"event":"cell","index":0,"state":"running","frames_done":2,"frames_total":4}"#,
+        );
+        assert_eq!(
+            j.cells[0].fraction, 0.5,
+            "a new frame starts at its first sample"
+        );
+        j.apply_line("Fra: 3 | Mem: 3M | Sample 16/64");
+        assert_eq!(j.cells[0].fraction, 0.5625);
+        let s = j.to_json();
+        assert_eq!(s["cells"][0]["frames"], json!({"done": 2, "total": 4}));
+        assert_eq!(s["progress"]["fraction"], json!(0.563));
+        j.apply_line(r#"BMCP_EVENT {"event":"progress","fraction":0.5,"message":"frame 3 (2/4)"}"#);
+        assert_eq!(j.to_json()["progress"]["message"], "frame 3 (2/4)");
+        j.apply_line(r#"BMCP_EVENT {"event":"cell","index":0,"state":"succeeded"}"#);
+        assert_eq!(j.progress(), (1, 1, 1.0));
+
+        // A single cell without frame counts follows the progress event.
+        let mut k = job(&["Cam"]);
+        k.apply_line(r#"BMCP_EVENT {"event":"cell","index":0,"state":"running"}"#);
+        k.apply_line(r#"BMCP_EVENT {"event":"progress","fraction":0.4,"message":"x"}"#);
+        assert_eq!(k.cells[0].fraction, 0.4);
+        // Several cells: the cells carry the progress, not the event.
+        let mut m = job(&["A", "B"]);
+        m.apply_line(r#"BMCP_EVENT {"event":"cell","index":0,"state":"running"}"#);
+        m.apply_line(r#"BMCP_EVENT {"event":"progress","fraction":0.5,"message":"x"}"#);
+        assert_eq!(m.cells[0].fraction, 0.0);
+    }
+
+    #[test]
+    fn warnings_of_the_plan_and_the_cells_are_reported() {
+        let mut j = job(&["A", "B"]);
+        j.warnings = vec!["could not measure the free space".into()];
+        j.apply_line(
+            r#"BMCP_EVENT {"event":"cell","index":1,"state":"succeeded","warnings":["pass mist is not in the render result"]}"#,
+        );
+        let s = j.to_json();
+        assert_eq!(
+            s["warnings"],
+            json!([
+                "could not measure the free space",
+                "B: pass mist is not in the render result"
+            ])
+        );
+        assert_eq!(
+            s["cells"][1]["warnings"],
+            json!(["pass mist is not in the render result"])
+        );
+        assert!(s["cells"][0].get("warnings").is_none());
+        assert!(job(&["A"]).to_json().get("warnings").is_none());
+    }
+
+    #[test]
+    fn image_of_an_animation_job_is_its_first_frame() {
+        let dir = std::env::temp_dir().join(format!("bmcp_frames_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in [
+            "Cam_0003.png",
+            "Cam_0002.png",
+            "Cam_0002_z.png",
+            "Cam_0004.bmcp_part.png",
+        ] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let pattern = format!("{}/Cam_####", dir.display());
+        let mut j = job(&["Cam"]);
+        j.frames = Some([2, 4, 1]);
+        j.cells[0].output = Some(pattern.clone());
+        j.cells[0].state = "succeeded".into();
+        j.state = JobState::Succeeded;
+        let jobs = RenderJobs::new();
+        jobs.jobs.lock().unwrap().insert(j.id.clone(), j);
+        let (path, data, sha) = jobs.output_for_image("render-1-1", None, None).unwrap();
+        assert_eq!(path, dir.join("Cam_0002.png"));
+        assert_eq!(data["source"], json!(path.to_string_lossy()));
+        assert_eq!(sha, None);
+        // A frame outside the rendered range is not the first one.
+        jobs.jobs
+            .lock()
+            .unwrap()
+            .get_mut("render-1-1")
+            .unwrap()
+            .frames = Some([3, 4, 1]);
+        let (path, _, _) = jobs.output_for_image("render-1-1", None, None).unwrap();
+        assert_eq!(path, dir.join("Cam_0003.png"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        let e = jobs.output_for_image("render-1-1", None, None).unwrap_err();
+        assert!(e.to_string().contains("no frame on disk"), "{e}");
+    }
+
+    #[test]
+    fn the_worker_loads_the_bridge_from_its_exact_path() {
+        let script = worker_script(
+            Path::new("C:/bridges/0.3.0-1-2"),
+            r#""{\"action\":\"run\"}""#,
+            r#""/tmp/p""#,
+        )
+        .unwrap();
+        assert!(script.contains("spec_from_file_location"), "{script}");
+        assert!(
+            script.contains("bridges/0.3.0-1-2") && script.contains("bmcp_bridge"),
+            "{script}"
+        );
+        assert!(!script.contains("sys.path"), "{script}");
+        assert!(script.contains(env!("CARGO_PKG_VERSION")), "{script}");
+        assert!(
+            script.ends_with(r#"m.render_job("{\"action\":\"run\"}", "/tmp/p")"#),
+            "{script}"
+        );
     }
 
     #[test]

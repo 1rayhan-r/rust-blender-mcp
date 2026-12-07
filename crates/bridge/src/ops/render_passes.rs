@@ -8,27 +8,28 @@ use crate::error::{OpErr, invalid};
 use crate::px::{Obj, Px, Saved, bpy};
 use crate::{kwargs, lookup};
 use bmcp_geom::pixels::{self, Samples};
-use bmcp_proto::render::{self as names, FileFormat, PassKind, PassSpec};
+use bmcp_proto::files::{self, Part};
+use bmcp_proto::render::{self as names, FileFormat, PassKind, PassSpec, WantedPass};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use serde_json::{Value, json};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-/// One pass written as a PNG.
+/// One pass a cell must have: written as a PNG when `pass_format=png`, and
+/// looked for in the render result either way.
 pub struct PngPass {
     /// File suffix: the pass name, prefixed with the view layer when several render.
     pub label: String,
-    /// Public pass name (z, normal, ...), or `lg_<group>`.
-    pub pass: String,
-    /// Render-result layer, with its view layer: "ViewLayer.Depth".
-    pub layer: String,
+    /// Where the pass is in the render result.
+    pub wanted: WantedPass,
     pub kind: PassKind,
 }
 
 /// The files written next to each output besides the beauty.
 pub struct Extras {
     pub pass_png: bool,
+    /// Every requested pass of every rendered view layer.
     pub png: Vec<PngPass>,
     /// Write `<stem>_passes.exr` (passes in EXR, beauty in another format).
     pub passes_exr: bool,
@@ -42,11 +43,22 @@ pub struct Extras {
 }
 
 impl Extras {
+    /// The pass PNGs, when `pass_format=png`.
+    fn pngs(&self) -> &[PngPass] {
+        if self.pass_png { &self.png } else { &[] }
+    }
+
+    /// Endings of the extra files of a cell, for `names::cell_stems`.
+    pub fn suffixes(&self) -> Vec<String> {
+        let labels: Vec<String> = self.pngs().iter().map(|p| p.label.clone()).collect();
+        names::derived_suffixes(&labels, self.passes_exr, &self.exposures)
+    }
+
     /// Files a verified skip_existing cell must also have.
     pub fn expected_files(&self, stem: &str) -> Vec<(String, &'static FileFormat)> {
         let png = names::file_format("png").expect("format");
         let mut out: Vec<(String, &'static FileFormat)> = self
-            .png
+            .pngs()
             .iter()
             .map(|p| (names::pass_file(stem, &p.label), png))
             .collect();
@@ -93,38 +105,46 @@ pub fn extras<'py>(
             "exposure {bad} is out of range: give stops between -20 and 20"
         )));
     }
+    let exposures = names::normalize_exposures(exposures);
     let layer_names: Vec<String> = layers
         .iter()
         .map(|l| l.string("name"))
         .collect::<PyResult<_>>()?;
     let mut png = Vec::new();
-    if pass_png {
-        for vl in &layer_names {
-            let prefix = |label: &str| {
-                if layer_names.len() > 1 {
-                    format!("{}_{label}", names::sanitize(vl))
-                } else {
-                    label.to_string()
-                }
-            };
-            for spec in passes {
-                let (_, layer) = spec.for_engine(engine).expect("resolved for the engine");
-                png.push(PngPass {
-                    label: prefix(spec.name),
+    for vl in &layer_names {
+        let prefix = |label: &str| {
+            if layer_names.len() > 1 {
+                format!("{}_{label}", names::sanitize(vl))
+            } else {
+                label.to_string()
+            }
+        };
+        for spec in passes {
+            png.push(PngPass {
+                label: prefix(spec.name),
+                wanted: WantedPass {
                     pass: spec.name.to_string(),
-                    layer: format!("{vl}.{layer}"),
-                    kind: spec.kind,
-                });
-            }
-            for group in light_groups {
-                let pass = format!("lg_{group}");
-                png.push(PngPass {
-                    label: prefix(&pass),
-                    layer: format!("{vl}.Combined_{group}"),
+                    view_layer: vl.clone(),
+                    candidates: spec
+                        .layer_names(engine)
+                        .into_iter()
+                        .map(String::from)
+                        .collect(),
+                },
+                kind: spec.kind,
+            });
+        }
+        for group in light_groups {
+            let pass = format!("lg_{group}");
+            png.push(PngPass {
+                label: prefix(&pass),
+                wanted: WantedPass {
                     pass,
-                    kind: PassKind::Color,
-                });
-            }
+                    view_layer: vl.clone(),
+                    candidates: vec![format!("Combined_{group}")],
+                },
+                kind: PassKind::Color,
+            });
         }
     }
     let mist = scene
@@ -137,7 +157,7 @@ pub fn extras<'py>(
         pass_png,
         png,
         passes_exr,
-        exposures: exposures.to_vec(),
+        exposures,
         exposure_format: display.unwrap_or(names::file_format("png").expect("format")),
         exposure_switch: display.is_none(),
         color_depth,
@@ -347,15 +367,6 @@ pub fn cycles_prefs(py: Python<'_>) -> PyResult<Option<Obj<'_>>> {
     Ok(Some(entry.g("preferences")?))
 }
 
-/// A light group name Blender and EXR channel names both take.
-fn group_name(s: &str) -> String {
-    let n: String = s
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    if n.is_empty() { "group".into() } else { n }
-}
-
 /// Creates one light group per light or per collection of lights on every
 /// rendered view layer, assigns the lights (and the world), and returns the
 /// group names. Created groups go to `groups` for removal afterwards.
@@ -367,8 +378,6 @@ pub fn make_light_groups<'py>(
     saved: &mut Saved<'py>,
     groups: &mut Vec<(Obj<'py>, Obj<'py>)>,
 ) -> Result<Vec<String>, OpErr> {
-    let mut assign: Vec<(Obj<'py>, String)> = Vec::new();
-    let mut names_used: Vec<String> = Vec::new();
     let mut lights: Vec<Obj<'py>> = scene
         .g("objects")?
         .each()?
@@ -383,7 +392,10 @@ pub fn make_light_groups<'py>(
             "light_groups: the scene has no lights that render (the world alone needs no groups)",
         ));
     }
-    for light in lights {
+    // What each light belongs to: its own name, or its first collection.
+    let mut bases: Vec<String> = Vec::new();
+    let mut of_light: Vec<usize> = Vec::new();
+    for light in &lights {
         let base = if mode == "per_light" {
             light.string("name")?
         } else {
@@ -395,30 +407,25 @@ pub fn make_light_groups<'py>(
                 .transpose()?
                 .unwrap_or_else(|| "Scene".into())
         };
-        let name = group_name(&base);
-        // Two lights or collections can sanitize alike: keep groups apart.
-        let name = if mode == "per_light" && names_used.contains(&name) {
-            let mut k = 2;
-            while names_used.contains(&format!("{name}_{k}")) {
-                k += 1;
-            }
-            format!("{name}_{k}")
-        } else {
-            name
-        };
-        if !names_used.contains(&name) {
-            names_used.push(name.clone());
-        }
-        assign.push((light, name));
+        let at = bases.iter().position(|b| *b == base).unwrap_or_else(|| {
+            bases.push(base);
+            bases.len() - 1
+        });
+        of_light.push(at);
     }
-    if let Some(world) = scene.opt("world")? {
-        let name = if names_used.iter().any(|n| n == "world") {
-            "world_env".to_string()
-        } else {
-            "world".to_string()
-        };
-        names_used.push(name.clone());
-        assign.push((world, name));
+    // Different sources can sanitize alike: their groups stay apart.
+    let world = scene.opt("world")?;
+    if world.is_some() {
+        bases.push("world".into());
+    }
+    let names_used = names::group_names(&bases);
+    let mut assign: Vec<(Obj<'py>, String)> = lights
+        .into_iter()
+        .zip(of_light)
+        .map(|(light, at)| (light, names_used[at].clone()))
+        .collect();
+    if let Some(world) = world {
+        assign.push((world, names_used[names_used.len() - 1].clone()));
     }
     for vl in layers {
         let coll = vl.g("lightgroups")?;
@@ -528,17 +535,9 @@ pub fn existing_indices(scene: &Obj<'_>) -> Result<Value, OpErr> {
     Ok(json!({"object_index": to_json(objects), "material_index": to_json(materials)}))
 }
 
-/// Free bytes on the file system of `path` (its nearest existing parent).
+/// Free bytes on the file system of `path` (its nearest existing ancestor).
 pub fn free_bytes(py: Python<'_>, path: &str) -> Option<u64> {
-    let mut p = Path::new(path).to_path_buf();
-    while !p.exists() {
-        if !p.pop() {
-            return None;
-        }
-    }
-    if p.as_os_str().is_empty() {
-        p = std::env::current_dir().ok()?;
-    }
+    let p = files::existing_ancestor(Path::new(path))?;
     py.import("shutil")
         .ok()?
         .call_method1("disk_usage", (p.to_string_lossy().into_owned(),))
@@ -580,6 +579,33 @@ pub fn verified(path: &Path, format: &FileFormat, expect: Option<[u32; 2]>) -> R
     names::verify_output(format, &head, &tail, size, expect)
 }
 
+/// Warnings for the requested passes a multilayer EXR does not hold, read
+/// from the channel names in its header.
+pub fn check_exr_passes(path: &Path, x: &Extras) -> Vec<String> {
+    if x.png.is_empty() {
+        return Vec::new();
+    }
+    let channels = std::fs::File::open(path)
+        .map_err(|e| e.to_string())
+        .and_then(|f| pixels::read_exr_headers(&mut std::io::BufReader::new(f)))
+        .map(|(headers, _)| {
+            headers
+                .iter()
+                .flat_map(|h| h.channels.iter().map(|c| c.name.clone()))
+                .collect::<Vec<String>>()
+        });
+    match channels {
+        Ok(channels) => {
+            let wanted: Vec<WantedPass> = x.png.iter().map(|p| p.wanted.clone()).collect();
+            names::check_passes(&channels, &wanted).1
+        }
+        Err(e) => vec![format!(
+            "could not check the passes in {}: {e}",
+            path.display()
+        )],
+    }
+}
+
 fn file_record(py: Python<'_>, path: &str) -> Result<Value, OpErr> {
     let bytes = std::fs::metadata(path)
         .map(|m| m.len())
@@ -606,18 +632,18 @@ fn save_render<'py>(py: Python<'py>, scene: &Obj<'py>, path: &str) -> Result<(),
     Ok(())
 }
 
-/// Writes bytes next to their final path, then renames them into place.
+/// Saves the render result under a temporary name, then renames it.
+fn save_committed<'py>(py: Python<'py>, scene: &Obj<'py>, path: &str) -> Result<(), OpErr> {
+    let part = Part::new(Path::new(path));
+    save_render(py, scene, &part.path().to_string_lossy())?;
+    part.commit().map_err(invalid)
+}
+
+/// Writes bytes under a temporary name, then renames them into place.
 fn write_atomic(path: &str, bytes: &[u8]) -> Result<(), OpErr> {
-    let part = format!("{path}.part");
-    std::fs::write(&part, bytes).map_err(|e| invalid(format!("cannot write {path}: {e}")))?;
-    if std::fs::rename(&part, path).is_err() {
-        let _ = std::fs::remove_file(path);
-        std::fs::rename(&part, path).map_err(|e| {
-            let _ = std::fs::remove_file(&part);
-            invalid(format!("cannot write {path}: {e}"))
-        })?;
-    }
-    Ok(())
+    let part = Part::new(Path::new(path));
+    std::fs::write(part.path(), bytes).map_err(|e| invalid(format!("cannot write {path}: {e}")))?;
+    part.commit().map_err(invalid)
 }
 
 fn hex(c: [u8; 3]) -> String {
@@ -645,13 +671,14 @@ pub fn write_extras<'py>(
             let image = render.g("image_settings")?;
             // Depth and cryptomatte ids need full floats.
             local.set(&image, "color_depth", "32")?;
-            save_render(py, scene, &path)
+            save_committed(py, scene, &path)
         })();
         local.restore();
         result?;
         let mut rec = file_record(py, &path)?;
         rec["kind"] = json!("passes_exr");
         files.push(rec);
+        notes.extend(check_exr_passes(Path::new(&path), x));
     }
     if x.pass_png && !x.png.is_empty() {
         let (written, missing) = write_pass_pngs(py, scene, render, p, stem)?;
@@ -675,7 +702,7 @@ pub fn write_extras<'py>(
                     local.set(&render.g("image_settings")?, "color_depth", depth)?;
                 }
                 local.set(&view, "exposure", base + ev)?;
-                save_render(py, scene, &path)
+                save_committed(py, scene, &path)
             })();
             local.restore();
             result?;
@@ -687,6 +714,10 @@ pub fn write_extras<'py>(
     }
     Ok((files, notes))
 }
+
+/// The pass buffer read back: its pixels, the layer found for each wanted
+/// pass, and warnings about the passes it lacks.
+type PassBuffer = (pixels::ExrImage, Vec<Option<String>>, Vec<String>);
 
 fn write_pass_pngs<'py>(
     py: Python<'py>,
@@ -720,13 +751,32 @@ fn write_pass_pngs<'py>(
         save_render(py, scene, &temp)
     })();
     local.restore();
-    saved_temp?;
+    if let Err(e) = saved_temp {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e);
+    }
     let zlib = py.import("zlib")?;
-    let prefixes: Vec<String> = x.png.iter().map(|p| format!("{}.", p.layer)).collect();
-    let read = (|| -> Result<pixels::ExrImage, OpErr> {
+    let read = (|| -> Result<PassBuffer, OpErr> {
         let file = std::fs::File::open(&temp)
             .map_err(|e| invalid(format!("cannot read the pass buffer: {e}")))?;
         let mut reader = std::io::BufReader::new(file);
+        // What the render result really holds decides which layer a pass is.
+        let (headers, _) = pixels::read_exr_headers(&mut reader).map_err(invalid)?;
+        let channels: Vec<String> = headers
+            .iter()
+            .flat_map(|h| h.channels.iter().map(|c| c.name.clone()))
+            .collect();
+        let wanted: Vec<WantedPass> = x.png.iter().map(|p| p.wanted.clone()).collect();
+        let (found, warnings) = names::check_passes(&channels, &wanted);
+        let prefixes: Vec<String> = x
+            .png
+            .iter()
+            .zip(&found)
+            .filter_map(|(p, f)| Some(format!("{}.{}.", p.wanted.view_layer, f.as_ref()?)))
+            .collect();
+        reader
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| invalid(format!("cannot read the pass buffer: {e}")))?;
         let mut inflate = |data: &[u8], len: usize| -> Result<Vec<u8>, String> {
             zlib.call_method1("decompress", (PyBytes::new(py, data), 15, len))
                 .and_then(|b| {
@@ -738,10 +788,11 @@ fn write_pass_pngs<'py>(
                 .map_err(|e| e.to_string())
         };
         let want = |name: &str| prefixes.iter().any(|p| name.starts_with(p.as_str()));
-        pixels::read_exr(&mut reader, &want, &mut inflate).map_err(invalid)
+        let img = pixels::read_exr(&mut reader, &want, &mut inflate).map_err(invalid)?;
+        Ok((img, found, warnings))
     })();
     let _ = std::fs::remove_file(&temp);
-    let img = read?;
+    let (img, found, warnings) = read?;
     let (w, h) = (img.width, img.height);
     let mut deflate = |data: &[u8]| -> Result<Vec<u8>, String> {
         zlib.call_method1("compress", (PyBytes::new(py, data), 6))
@@ -754,9 +805,13 @@ fn write_pass_pngs<'py>(
             .map_err(|e| e.to_string())
     };
     let mut files = Vec::new();
-    let mut notes = Vec::new();
-    for pass in &x.png {
-        let chan = |suffix: &str| img.channels.get(&format!("{}.{suffix}", pass.layer));
+    let mut notes = warnings;
+    for (pass, found) in x.png.iter().zip(&found) {
+        let Some(found) = found else {
+            continue;
+        };
+        let layer = format!("{}.{found}", pass.wanted.view_layer);
+        let chan = |suffix: &str| img.channels.get(&format!("{layer}.{suffix}"));
         let chans =
             |list: &[&str]| -> Option<Vec<&Vec<f32>>> { list.iter().map(|s| chan(s)).collect() };
         let mut meta = json!({});
@@ -779,7 +834,7 @@ fn write_pass_pngs<'py>(
             }),
             PassKind::Normal => chans(&["X", "Y", "Z"]).map(|c| {
                 meta["mapping"] = json!("rgb = xyz * 0.5 + 0.5");
-                if pass.pass == "normal" {
+                if pass.wanted.pass == "normal" {
                     meta["space"] = json!("world");
                 }
                 pixels::normal_rgb(c[0], c[1], c[2])
@@ -801,7 +856,7 @@ fn write_pass_pngs<'py>(
             }),
             PassKind::Index => chan("X").map(|v| {
                 let (s, counts) = pixels::index_rgb(v);
-                let legend = p.legend.get(pass.pass.as_str());
+                let legend = p.legend.get(pass.wanted.pass.as_str());
                 meta["ids"] = object(counts.iter().map(|(id, n)| {
                     (
                         id.to_string(),
@@ -817,7 +872,7 @@ fn write_pass_pngs<'py>(
             }),
             PassKind::Crypto => chan("r").map(|v| {
                 let (s, counts) = pixels::crypto_rgb(v);
-                let manifest = crypto_manifest(&img, &pass.layer);
+                let manifest = crypto_manifest(&img, &layer);
                 meta["ids"] = object(counts.iter().filter(|(b, _)| *b != 0).map(|(bits, n)| {
                     let name = manifest
                         .iter()
@@ -837,8 +892,8 @@ fn write_pass_pngs<'py>(
         };
         let Some(samples) = samples else {
             notes.push(format!(
-                "{} is not in the render result ({})",
-                pass.pass, pass.layer
+                "pass {} has no usable channels in {layer}",
+                pass.wanted.pass
             ));
             continue;
         };
@@ -848,6 +903,7 @@ fn write_pass_pngs<'py>(
         let mut rec = file_record(py, &path)?;
         rec["kind"] = json!("pass");
         rec["pass"] = json!(pass.label);
+        rec["layer"] = json!(layer);
         rec["bit_depth"] = json!(samples.depth);
         if let (Value::Object(r), Value::Object(m)) = (&mut rec, meta) {
             r.extend(m);

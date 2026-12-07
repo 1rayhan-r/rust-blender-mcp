@@ -922,7 +922,23 @@ fn async_render_job_start_poll_and_cropped_image() {
     let mut mcp = Mcp::start();
     mcp.ok("session", json!({"action": "launch", "headless": true}));
 
-    let out_path = std::env::temp_dir().join(format!("bmcp_e2e_async_{}.png", std::process::id()));
+    // A bad frame range is refused as the blocking render refuses it, before
+    // any checkpoint or worker exists.
+    let invalid = mcp.call("render", json!({"action": "start", "frames": [5, 3, 1]}));
+    assert!(
+        invalid.error && invalid.text.contains("frames: end is before start"),
+        "{}",
+        invalid.text
+    );
+    let jobs = mcp.ok("render", json!({"action": "status"}));
+    assert_eq!(jobs.data["jobs"], json!([]));
+
+    // The output is exactly the file asked for: dots in the stem and an
+    // upper-case extension stay, and a neighbouring shot.png is not touched.
+    let adjacent = std::env::temp_dir().join(format!("bmcp_e2e_async_{}.png", std::process::id()));
+    std::fs::write(&adjacent, b"preexisting output").unwrap();
+    let out_path = adjacent.with_extension("jpg.PNG");
+    let slashes = |p: &str| p.replace('\\', "/");
     let started = mcp.ok(
         "render",
         json!({
@@ -954,6 +970,32 @@ fn async_render_job_start_poll_and_cropped_image() {
         std::thread::sleep(Duration::from_millis(200));
     }
     assert_eq!(final_state, "succeeded", "job data: {last_data}");
+    assert_eq!(
+        slashes(last_data["output"].as_str().unwrap_or("")),
+        slashes(&out_path.to_string_lossy()),
+        "{last_data}"
+    );
+    let written = std::fs::metadata(&out_path)
+        .expect("the requested file exists")
+        .len();
+    assert_eq!(
+        last_data["size_bytes"].as_u64(),
+        Some(written),
+        "{last_data}"
+    );
+    assert!(written > 0 && last_data["error"].is_null(), "{last_data}");
+    assert_eq!(std::fs::read(&adjacent).unwrap(), b"preexisting output");
+    // No temporary file is left next to the output.
+    let leftovers = std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with(&format!("bmcp_e2e_async_{}", std::process::id()))
+                && n.contains(".bmcp_part")
+        })
+        .count();
+    assert_eq!(leftovers, 0);
 
     let img = mcp.ok(
         "render",
@@ -964,6 +1006,7 @@ fn async_render_job_start_poll_and_cropped_image() {
     assert_eq!(img.data["preview_size"], json!([48, 32]));
 
     let _ = std::fs::remove_file(&out_path);
+    let _ = std::fs::remove_file(&adjacent);
     mcp.ok("session", json!({"action": "close"}));
 }
 

@@ -9,6 +9,7 @@ use crate::error::{OpErr, OpResult, describe, invalid};
 use crate::px::{Obj, Px, Saved, bpy};
 use crate::transport::Job;
 use crate::{ctx, kwargs, lookup, runtime};
+use bmcp_proto::files::{self, Part};
 use bmcp_proto::render::{self as names, FileFormat, PassSpec};
 use bmcp_proto::{Blob, RenderAction, RenderArgs, Reply};
 use pyo3::prelude::*;
@@ -195,6 +196,7 @@ fn plan(py: Python<'_>, a: &RenderArgs) -> OpResult {
                 "passes": p.passes.iter().map(|s| s.name).collect::<Vec<_>>(),
                 "light_groups": p.light_groups,
                 "legend": p.legend,
+                "warnings": p.warnings,
                 "disk": {"path": target, "free_bytes": free},
             })),
             blobs: Vec::new(),
@@ -282,25 +284,10 @@ pub(crate) fn still_output_path(
     }
     let absolute: String = bpy.path("path.abspath")?.call1((path,))?.extract()?;
     let expected = render.string("file_extension")?;
-    let extension = Path::new(&absolute)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(|ext| format!(".{}", ext.to_ascii_lowercase()));
-    let resolved = match extension.as_deref() {
-        Some(ext)
-            if ext.eq_ignore_ascii_case(&expected)
-                || matches!(
-                    (expected.as_str(), ext),
-                    (".jpg", ".jpeg") | (".tif", ".tiff")
-                ) =>
-        {
-            PathBuf::from(absolute)
-        }
-        Some(ext) if bpy.path("path.extensions_image")?.contains(ext)? => {
-            Path::new(&absolute).with_extension(expected.trim_start_matches('.'))
-        }
-        _ => PathBuf::from(format!("{absolute}{expected}")),
-    };
+    let images = bpy.path("path.extensions_image")?;
+    let resolved = names::resolve_still(&absolute, &expected, |ext| {
+        images.contains(ext).unwrap_or(false)
+    });
     Ok(std::path::absolute(resolved).ok())
 }
 
@@ -356,8 +343,12 @@ fn save_preview<'py>(
 
 /// One camera or viewpoint to render.
 pub(crate) struct Cell<'py> {
+    /// Position among the cells, as the worker's events number them.
+    pub index: usize,
     /// Camera or viewpoint name, as reported.
     pub name: String,
+    /// File stem of the cell, unique among the cells.
+    pub stem: String,
     pub camera: Option<Obj<'py>>,
     pub viewpoint: Option<(String, Value)>,
     /// Requested output: a file path for a still or movie, a prefix for frames.
@@ -380,6 +371,8 @@ pub(crate) struct Prepared<'py> {
     pub movie: bool,
     /// Explicit resolution, re-applied after a viewpoint sets its own.
     pub resolution: Option<[u32; 2]>,
+    /// What could not be done as asked (a pass this Blender does not have).
+    pub warnings: Vec<String>,
 }
 
 fn upper(s: &str) -> String {
@@ -396,6 +389,9 @@ fn prepare<'py>(
     groups: &mut Vec<(Obj<'py>, Obj<'py>)>,
 ) -> Result<Prepared<'py>, OpErr> {
     let render = scene.g("render")?;
+    if let Some(frames) = a.frames {
+        names::check_frames(frames).map_err(invalid)?;
+    }
     if let Some(engine) = &a.engine {
         saved.set(&render, "engine", upper(engine)).map_err(|_| {
             invalid(format!(
@@ -406,7 +402,8 @@ fn prepare<'py>(
     let engine = render.string("engine")?;
     let cycles = engine == "CYCLES";
     // Blend-relative paths (//) resolve against this file here, not against
-    // a worker's snapshot.
+    // a worker's snapshot; other relative paths against this process's
+    // directory, so that planning and the worker write to the same place.
     let output: Option<String> = match &a.output {
         Some(o) if o.starts_with("//") => Some(
             bpy(py)?
@@ -415,7 +412,8 @@ fn prepare<'py>(
                 .extract::<String>()?
                 .replace('\\', "/"),
         ),
-        other => other.clone(),
+        Some(o) => Some(files::absolute_output(o)),
+        None => None,
     };
     let need_cycles = |what: &str| -> Result<(), OpErr> {
         if cycles {
@@ -563,16 +561,33 @@ fn prepare<'py>(
             "no view layer is enabled for rendering (scene view_layer_action=list shows them)",
         ));
     }
-    for spec in &pass_list {
+    let mut warnings: Vec<String> = Vec::new();
+    let mut available: Vec<&'static PassSpec> = Vec::new();
+    for spec in pass_list {
         let (prop, _) = spec.for_engine(&engine).expect("resolved for the engine");
+        let mut found = true;
         for vl in &layers {
             let (target, attr) = match prop.strip_prefix("cycles.") {
                 Some(rest) => (vl.g("cycles")?, rest),
                 None => (vl.clone(), prop),
             };
-            saved.set(&target, attr, true)?;
+            // A Blender version without the property cannot render the pass.
+            if target.hasattr(attr)? {
+                saved.set(&target, attr, true)?;
+            } else {
+                found = false;
+            }
+        }
+        if found {
+            available.push(spec);
+        } else {
+            warnings.push(format!(
+                "pass {}: this Blender has no view layer property {prop}, so it is not rendered",
+                spec.name
+            ));
         }
     }
+    let pass_list = available;
     let mut light_groups = Vec::new();
     if let Some(mode) = &lg_mode {
         light_groups = passes::make_light_groups(py, scene, &layers, mode, saved, groups)?;
@@ -603,6 +618,20 @@ fn prepare<'py>(
         None => json!({}),
     };
 
+    let extras = passes::extras(
+        &render,
+        &engine,
+        &pass_list,
+        pass_png,
+        any_passes && !pass_png && current != Some(multilayer),
+        &light_groups,
+        &layers,
+        &a.exposures,
+        a.color_depth,
+        current,
+        scene,
+    )?;
+
     // Cells: cameras, then viewpoints; or the one scene camera.
     let mut cells = Vec::new();
     if (!a.cameras.is_empty() || !a.viewpoints.is_empty()) && a.camera.is_some() {
@@ -612,7 +641,9 @@ fn prepare<'py>(
     }
     for cam in passes::cameras(py, scene, &a.cameras)? {
         cells.push(Cell {
+            index: cells.len(),
             name: cam.string("name")?,
+            stem: String::new(),
             camera: Some(cam),
             viewpoint: None,
             output: String::new(),
@@ -620,7 +651,9 @@ fn prepare<'py>(
     }
     for (name, vp) in passes::viewpoints(scene, &a.viewpoints)? {
         cells.push(Cell {
+            index: cells.len(),
             name: name.clone(),
+            stem: String::new(),
             camera: None,
             viewpoint: Some((name, vp)),
             output: String::new(),
@@ -643,7 +676,9 @@ fn prepare<'py>(
             return Err(invalid("the scene has no camera to render from"));
         }
         cells.push(Cell {
+            index: 0,
             name: camera.string("name")?,
+            stem: String::new(),
             camera: None,
             viewpoint: None,
             output: String::new(),
@@ -671,16 +706,21 @@ fn prepare<'py>(
                 .to_string_lossy()
                 .replace('\\', "/"),
         };
-        let stems = names::cell_stems(&cells.iter().map(|c| c.name.clone()).collect::<Vec<_>>());
+        let stems = names::cell_stems(
+            &cells.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
+            &extras.suffixes(),
+        );
         for (cell, stem) in cells.iter_mut().zip(stems) {
             cell.output = if a.frames.is_some() && !movie {
                 names::join(&d, &format!("{stem}_"))
             } else {
                 names::cell_output(&d, &stem, &ext)
             };
+            cell.stem = stem;
         }
         dir = Some(d);
     } else {
+        cells[0].stem = names::sanitize(&cells[0].name);
         let temp = |tag: &str, ext: &str| {
             std::env::temp_dir()
                 .join(format!("bmcp_{tag}_{}_{serial}{ext}", std::process::id()))
@@ -688,6 +728,8 @@ fn prepare<'py>(
                 .replace('\\', "/")
         };
         cells[0].output = match (&output, a.frames.is_some(), movie) {
+            // A prefix for frames: an image extension on it is dropped.
+            (Some(o), true, false) => names::strip_ext(o).to_string(),
             (Some(o), _, _) => o.clone(),
             (None, true, true) => temp("anim", ".mp4"),
             (None, true, false) => temp("anim", "_"),
@@ -695,19 +737,6 @@ fn prepare<'py>(
         };
     }
 
-    let extras = passes::extras(
-        &render,
-        &engine,
-        &pass_list,
-        pass_png,
-        any_passes && !pass_png && current != Some(multilayer),
-        &light_groups,
-        &layers,
-        &a.exposures,
-        a.color_depth,
-        current,
-        scene,
-    )?;
     Ok(Prepared {
         output,
         engine,
@@ -720,6 +749,7 @@ fn prepare<'py>(
         frames: a.frames,
         movie,
         resolution: a.resolution,
+        warnings,
     })
 }
 
@@ -794,6 +824,7 @@ fn render<'py>(
     let mut cell_results = Vec::new();
     let mut blobs = Vec::new();
     let mut notes = Vec::new();
+    let mut warnings = p.warnings.clone();
     let mut text = String::new();
     let mut data = json!({});
     let mut last_frame = None;
@@ -816,7 +847,7 @@ fn render<'py>(
         let attempt = (|| -> Result<(Outcome, [i64; 2]), OpErr> {
             let skipped = enter_cell(py, scene, &p, cell, saved)?;
             if !skipped.is_empty() {
-                notes.push(format!(
+                warnings.push(format!(
                     "viewpoint {}: could not restore {}",
                     cell.name,
                     skipped.join(", ")
@@ -849,6 +880,7 @@ fn render<'py>(
             Err(e) if multi => {
                 // One failed camera does not stop the others.
                 let message = e.message(py);
+                files::remove_parts(&cell.output);
                 record["state"] = json!("failed");
                 record["error"] = json!(message);
                 record["elapsed_s"] = json!(round2(cell_started.elapsed().as_secs_f64()));
@@ -868,6 +900,20 @@ fn render<'py>(
         }
         record["canvas_size"] = json!([w, h]);
         record["elapsed_s"] = json!(round2(cell_started.elapsed().as_secs_f64()));
+        if !outcome.warnings.is_empty() {
+            record["warnings"] = json!(outcome.warnings);
+            let from = if multi {
+                format!("{}: ", cell.name)
+            } else {
+                String::new()
+            };
+            for w in &outcome.warnings {
+                let w = format!("{from}{w}");
+                if !warnings.contains(&w) {
+                    warnings.push(w);
+                }
+            }
+        }
         last_frame = outcome.last_frame.or(last_frame);
         let mut event = record.clone();
         event["index"] = json!(i);
@@ -900,6 +946,14 @@ fn render<'py>(
         cell_results.push(record);
     }
 
+    // Cells a cancel kept from starting are reported, not left out.
+    for cell in p.cells.iter().skip(cell_results.len()) {
+        cell_results.push(json!({
+            "camera": cell.name,
+            "viewpoint": cell.viewpoint.as_ref().map(|(n, _)| n),
+            "state": "cancelled",
+        }));
+    }
     let engine = &p.engine;
     if multi {
         let count = |state: &str| cell_results.iter().filter(|c| c["state"] == state).count();
@@ -918,8 +972,9 @@ fn render<'py>(
         if failed > 0 {
             text.push_str(&format!(" ({failed} failed)"));
         }
-        if cell_results.len() < total {
-            text.push_str(" Rendering stopped before every cell finished.");
+        let cancelled = count("cancelled");
+        if cancelled > 0 {
+            text.push_str(&format!(" ({cancelled} cancelled)"));
         }
         let [w, h] = canvas(&render)?;
         data = json!({
@@ -967,6 +1022,10 @@ fn render<'py>(
     if !notes.is_empty() {
         text.push_str(&format!("\nNotes: {}", notes.join("; ")));
     }
+    if !warnings.is_empty() {
+        text.push_str(&format!("\nWarnings: {}", warnings.join("; ")));
+        data["warnings"] = json!(warnings);
+    }
     data["last_frame"] = json!(last_frame);
     data["elapsed_s"] = json!(started.elapsed().as_secs_f64());
     Ok(Reply {
@@ -990,6 +1049,50 @@ struct Outcome {
     last_frame: Option<i32>,
     /// A fresh render result exists (for the preview).
     rendered: bool,
+    /// What could not be done as asked (a pass the render result lacks).
+    warnings: Vec<String>,
+}
+
+/// Renders through a temporary name. Blender gets the complete name of the
+/// part file (`use_file_extension` off, so it cannot swap an extension),
+/// and the file takes its final name only when the render has finished: a
+/// final name never holds a half-written image, and what a killed render
+/// leaves behind is recognizable. Without a known final path (templates,
+/// multiview) Blender names the file. `run` tells whether Blender finished.
+fn render_into<'py>(
+    render: &Obj<'py>,
+    expected: Option<&Path>,
+    requested: &str,
+    run: impl FnOnce() -> Result<bool, OpErr>,
+) -> Result<bool, OpErr> {
+    let part = expected.map(Part::new);
+    let mut local = Saved::default();
+    let result = (|| -> Result<bool, OpErr> {
+        match &part {
+            Some(p) => {
+                local.set(render, "use_file_extension", false)?;
+                render.setattr("filepath", p.path().to_string_lossy().replace('\\', "/"))?;
+            }
+            None => render.setattr("filepath", requested)?,
+        }
+        run()
+    })();
+    local.restore();
+    let finished = result?;
+    if finished
+        && let Some(p) = part
+        && p.path().is_file()
+    {
+        p.commit().map_err(invalid)?;
+    }
+    Ok(finished)
+}
+
+/// True when the beauty itself is a multilayer EXR holding the passes.
+fn passes_in_beauty(p: &Prepared<'_>, format: Option<&FileFormat>) -> bool {
+    !p.extras.pass_png
+        && !p.extras.png.is_empty()
+        && format.is_some_and(|f| f.name == "exr_multilayer")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1005,7 +1108,6 @@ fn render_still<'py>(
 ) -> Result<Outcome, OpErr> {
     let op = bpy.path("ops.render.render")?;
     let path = &cell.output;
-    render.setattr("filepath", path)?;
     let expected = still_output_path(bpy, render, path)?;
     let engine = &p.engine;
     let [w, h] = canvas(render)?;
@@ -1042,15 +1144,18 @@ fn render_still<'py>(
             data,
             last_frame: None,
             rendered: false,
+            warnings: Vec::new(),
         });
     }
     let before = expected.as_deref().and_then(file_stamp);
     let frame = scene.g("frame_current")?.extract::<i32>()?;
     let started = Instant::now();
-    if !op
-        .call((), Some(&kwargs!(py, "write_still" => true)))?
-        .contains("FINISHED")?
-    {
+    let finished = render_into(render, expected.as_deref(), path, || {
+        Ok(op
+            .call((), Some(&kwargs!(py, "write_still" => true)))?
+            .contains("FINISHED")?)
+    })?;
+    if !finished {
         return Err(invalid("Blender did not finish rendering the frame"));
     }
     let mut text = format!(
@@ -1058,6 +1163,7 @@ fn render_still<'py>(
         started.elapsed().as_secs_f64()
     );
     let mut record = json!({"state": "succeeded"});
+    let mut warnings = Vec::new();
     let output = match expected
         .as_deref()
         .and_then(|path| file_stamp(path).map(|stamp| (path, stamp)))
@@ -1070,6 +1176,9 @@ fn render_still<'py>(
             record["bytes"] = json!(after.0);
             record["sha256"] = json!(sha);
             data["output"] = json!({"path": written, "size_bytes": after.0});
+            if passes_in_beauty(p, format) {
+                warnings.extend(passes::check_exr_passes(out, &p.extras));
+            }
             Some(written)
         }
         _ => {
@@ -1080,6 +1189,7 @@ fn render_still<'py>(
     };
     let stem = names::strip_ext(output.as_deref().unwrap_or(path)).replace('\\', "/");
     let (files, extra_notes) = passes::write_extras(py, scene, render, p, &stem)?;
+    warnings.extend(extra_notes);
     if !files.is_empty() {
         text.push_str(&format!(" Also wrote {} file(s):", files.len()));
         for f in &files {
@@ -1095,13 +1205,10 @@ fn render_still<'py>(
         record["files"] = json!(files);
         data["files"] = json!(files);
     }
-    if !extra_notes.is_empty() {
-        text.push_str(&format!(" Notes: {}.", extra_notes.join("; ")));
-    }
     if let (Some(dir), Some(fmt)) = (sink.preview_dir(), format)
         && !matches!(fmt.name, "png" | "jpeg")
     {
-        let file = names::join(dir, &format!("{}.png", names::sanitize(&cell.name)));
+        let file = names::join(dir, &format!("{}.png", cell.stem));
         if save_preview(bpy, scene, render, &file).is_ok() {
             record["preview"] = json!(file);
         }
@@ -1112,6 +1219,7 @@ fn render_still<'py>(
         data,
         last_frame: Some(frame),
         rendered: true,
+        warnings,
     })
 }
 
@@ -1130,9 +1238,7 @@ fn render_frames<'py>(
 ) -> Result<Outcome, OpErr> {
     let op = bpy.path("ops.render.render")?;
     let step = step.max(1);
-    if end < start {
-        return Err(invalid("frames: end is before start"));
-    }
+    names::check_frames([start, end, step]).map_err(invalid)?;
     let count = (i64::from(end) - i64::from(start)) / i64::from(step) + 1;
     let prefix = cell.output.clone();
     let format = names::format_from_blender(
@@ -1142,16 +1248,33 @@ fn render_frames<'py>(
     );
     let [w, h] = canvas(render)?;
     let started = Instant::now();
-    let (mut done, mut skipped) = (0, 0);
+    let (mut done, mut skipped) = (0i64, 0i64);
     let mut last_frame = None;
     let mut files = Vec::new();
+    let mut warnings = Vec::new();
+    let mut stopped: Option<String> = None;
+    let mut cancelled = false;
+    let mut checked = false;
+    let progress = |done: i64, f: i32| {
+        sink.cell(&json!({
+            "index": cell.index, "camera": cell.name, "state": "running",
+            "frames_done": done, "frames_total": count,
+        }));
+        if !multi {
+            sink.progress(
+                done as f32 / count as f32,
+                format!("frame {f} ({done}/{count})"),
+            );
+        }
+    };
+    progress(0, start);
     for f in (start..=end).step_by(step as usize) {
         if runtime::cancelled() {
+            cancelled = true;
             break;
         }
         scene.call_method1("frame_set", (f,))?;
         let frame_path = format!("{prefix}{f:04}");
-        render.setattr("filepath", &frame_path)?;
         let expected = still_output_path(bpy, render, &frame_path)?;
         let stem = names::strip_ext(
             &expected
@@ -1170,12 +1293,16 @@ fn render_frames<'py>(
         {
             skipped += 1;
             done += 1;
+            progress(done, f);
             continue;
         }
-        if !op
-            .call((), Some(&kwargs!(py, "write_still" => true)))?
-            .contains("FINISHED")?
-        {
+        let finished = render_into(render, expected.as_deref(), &frame_path, || {
+            Ok(op
+                .call((), Some(&kwargs!(py, "write_still" => true)))?
+                .contains("FINISHED")?)
+        })?;
+        if !finished {
+            stopped = Some(format!("Blender did not finish rendering frame {f}"));
             break;
         }
         done += 1;
@@ -1186,18 +1313,22 @@ fn render_frames<'py>(
                 "path": out.display().to_string(),
                 "bytes": std::fs::metadata(out).map(|m| m.len()).unwrap_or(0),
             }));
+            if !checked && passes_in_beauty(p, format) {
+                warnings.extend(passes::check_exr_passes(out, &p.extras));
+                checked = true;
+            }
         }
-        let (extra, _) = passes::write_extras(py, scene, render, p, &stem)?;
+        let (extra, notes) = passes::write_extras(py, scene, render, p, &stem)?;
+        for note in notes {
+            if !warnings.contains(&note) {
+                warnings.push(note);
+            }
+        }
         files.extend(extra.into_iter().map(|mut e| {
             e["frame"] = json!(f);
             e
         }));
-        if !multi {
-            sink.progress(
-                done as f32 / count as f32,
-                format!("frame {f} ({done}/{count})"),
-            );
-        }
+        progress(done, f);
     }
     let engine = &p.engine;
     let mut text = format!(
@@ -1223,25 +1354,44 @@ fn render_frames<'py>(
         "frames_skipped": skipped,
         "output_prefix": prefix,
     });
-    let state = if done < count {
-        "failed"
-    } else if skipped == done {
-        "skipped"
+    let state = if done >= count {
+        if skipped == done {
+            "skipped"
+        } else {
+            "succeeded"
+        }
+    } else if cancelled {
+        "cancelled"
     } else {
-        "succeeded"
+        "failed"
     };
+    let mut record = json!({
+        "state": state,
+        "output": format!("{prefix}####"),
+        "frames_rendered": done - skipped,
+        "frames_skipped": skipped,
+        "files": files,
+    });
+    if state == "failed" {
+        record["error"] = json!(stopped.unwrap_or_else(|| "rendering stopped early".into()));
+    }
+    // Formats the server cannot decode get a PNG of the last frame rendered.
+    if last_frame.is_some()
+        && let (Some(dir), Some(fmt)) = (sink.preview_dir(), format)
+        && !matches!(fmt.name, "png" | "jpeg")
+    {
+        let file = names::join(dir, &format!("{}.png", cell.stem));
+        if save_preview(bpy, scene, render, &file).is_ok() {
+            record["preview"] = json!(file);
+        }
+    }
     Ok(Outcome {
-        record: json!({
-            "state": state,
-            "output": format!("{prefix}####"),
-            "frames_rendered": done - skipped,
-            "frames_skipped": skipped,
-            "files": files,
-        }),
+        record,
         text,
         data,
         last_frame,
         rendered: last_frame.is_some(),
+        warnings,
     })
 }
 
@@ -1255,10 +1405,12 @@ fn render_movie<'py>(
     skip_existing: bool,
 ) -> Result<Outcome, OpErr> {
     let [start, end, step] = p.frames.expect("movies need frames");
-    if end < start {
-        return Err(invalid("frames: end is before start"));
-    }
-    let path = cell.output.clone();
+    names::check_frames([start, end, step]).map_err(invalid)?;
+    // The complete file name: Blender is told not to add an extension or a
+    // frame range to it.
+    let target = std::path::absolute(names::movie_path(&cell.output))
+        .map_err(|e| invalid(format!("bad movie path {}: {e}", cell.output)))?;
+    let path = target.display().to_string();
     let movie = names::file_format("mp4").expect("format");
     let [w, h] = canvas(render)?;
     let data = |state: &str| -> PyResult<Value> {
@@ -1267,13 +1419,13 @@ fn render_movie<'py>(
             "camera": scene.g("camera")?.string("name")?,
             "canvas_size": [w, h],
             "file_format": "FFMPEG",
-            "frames_requested": (end - start) / step.max(1) + 1,
+            "frames_requested": (i64::from(end) - i64::from(start)) / i64::from(step.max(1)) + 1,
             "state": state,
         }))
     };
-    if skip_existing && passes::verified(Path::new(&path), movie, None).is_ok() {
-        let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let sha = passes::sha256_file(py, Path::new(&path))?;
+    if skip_existing && passes::verified(&target, movie, None).is_ok() {
+        let bytes = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+        let sha = passes::sha256_file(py, &target)?;
         let mut d = data("skipped")?;
         d["output"] = json!({"path": path, "size_bytes": bytes});
         return Ok(Outcome {
@@ -1282,6 +1434,7 @@ fn render_movie<'py>(
             data: d,
             last_frame: None,
             rendered: false,
+            warnings: Vec::new(),
         });
     }
     // The movie writer takes the frame range from the scene.
@@ -1294,23 +1447,24 @@ fn render_movie<'py>(
         scene.setattr("frame_start", start)?;
         scene.setattr("frame_end", end)?;
         scene.setattr("frame_step", step.max(1))?;
-        render.setattr("filepath", &path)?;
-        let before = file_stamp(Path::new(&path));
+        let before = file_stamp(&target);
         let started = Instant::now();
         let op = bpy.path("ops.render.render")?;
-        if !op
-            .call((), Some(&kwargs!(py, "animation" => true)))?
-            .contains("FINISHED")?
-        {
+        let finished = render_into(render, Some(&target), &path, || {
+            Ok(op
+                .call((), Some(&kwargs!(py, "animation" => true)))?
+                .contains("FINISHED")?)
+        })?;
+        if !finished {
             return Err(invalid("Blender did not finish rendering the animation"));
         }
-        let after = file_stamp(Path::new(&path));
+        let after = file_stamp(&target);
         let Some(stamp) = after.filter(|a| Some(*a) != before) else {
             return Err(invalid(format!(
                 "the movie was not written to {path}; check that this Blender has FFmpeg"
             )));
         };
-        let sha = passes::sha256_file(py, Path::new(&path))?;
+        let sha = passes::sha256_file(py, &target)?;
         let mut d = data("succeeded")?;
         d["output"] = json!({"path": path, "size_bytes": stamp.0});
         Ok(Outcome {
@@ -1324,6 +1478,7 @@ fn render_movie<'py>(
             data: d,
             last_frame: Some(end),
             rendered: false,
+            warnings: Vec::new(),
         })
     })();
     local.restore();

@@ -374,32 +374,22 @@ pub struct LookArgs {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum RenderAction {
-    /// Blocking render inside the active Blender instance (default).
-    /// engine, samples, resolution, device, denoise, time_limit, region,
-    /// passes, index_passes and light_groups apply to this render only and
-    /// are put back after it. cameras and viewpoints render one cell each into
-    /// the output directory as `<camera>.<ext>` (`<camera>_####` for frames);
-    /// a failed cell does not stop the others. pass_format=png writes depth
-    /// and mist normalized to 16 bit (near/far reported), normals remapped to
-    /// 0..1, index and cryptomatte passes as flat ID colours with a legend.
+    /// Blocking render in the active Blender (default). Cameras and viewpoints
+    /// render one cell each into `output`; a failed cell does not stop the others.
     #[default]
     Run,
-    /// Snapshot the scene and start a non-blocking background render worker
-    /// with the same arguments as run, returning a job_id immediately. Refused
-    /// when the output's disk has less free space than BMCP_MIN_FREE_GB (2).
+    /// Background render from a checkpoint; returns a job_id. Refused when the
+    /// output's disk has under BMCP_MIN_FREE_GB (2) free.
     Start,
-    /// Check progress and result of a background render job (or list all jobs
-    /// when job_id is omitted): every cell's state, output, bytes, SHA-256 and
-    /// time, overall progress and the running cell's sample fraction.
+    /// Progress, cells and results of a background job (every job without job_id).
     Status,
-    /// Stop a running background render job.
+    /// Stop a background job.
     Cancel,
-    /// Fetch a preview image (optionally cropped) from a completed background
-    /// render job: camera picks a cell, pass one of its pass PNGs.
+    /// Preview a finished job's cell (camera), pass or first frame.
     Image,
-    /// Read the effective render configuration: engine, device, sampling, denoising, light paths, resolution, region, colour management, output and passes.
+    /// Read the effective render configuration.
     Settings,
-    /// Apply render options from typed fields (and raw scene paths in `settings`) as one undo step, then report what changed, what the engine cannot take, and the effective result.
+    /// Apply typed fields and raw scene paths in `settings` as one undo step.
     Configure,
 }
 
@@ -411,7 +401,7 @@ pub struct RenderArgs {
     /// Background render job id (for status, cancel, image).
     #[serde(default)]
     pub job_id: Option<String>,
-    /// Normalized crop rectangle [x0, y0, x1, y1] in 0..1 (top-left origin) for action=image.
+    /// image: crop [x0, y0, x1, y1] in 0..1, top-left origin.
     #[serde(default)]
     pub crop: Option<[f32; 4]>,
     /// CYCLES, BLENDER_EEVEE or BLENDER_WORKBENCH. Default: the scene's engine.
@@ -423,27 +413,22 @@ pub struct RenderArgs {
     /// Output size in pixels, [width, height]. Default: the scene's.
     #[serde(default)]
     pub resolution: Option<[u32; 2]>,
-    /// Camera object to render from. Default: the scene camera. image: the
-    /// cell to show.
+    /// Camera to render from (default: the scene's); image: the cell.
     #[serde(default)]
     pub camera: Option<String>,
     /// Frame to render. Default: the current frame.
     #[serde(default)]
     pub frame: Option<i32>,
-    /// Render an animation instead: [start, end, step]. With configure it
-    /// sets the scene frame range.
+    /// Animation [start, end, step]; configure sets the scene range.
     #[serde(default)]
     pub frames: Option<[i32; 3]>,
-    /// Where to save. A file for a still, a directory or prefix for an
-    /// animation, a directory for cameras or viewpoints. Default: a temporary
-    /// file or directory.
+    /// File for a still, prefix for frames, directory for cameras or viewpoints.
     #[serde(default)]
     pub output: Option<String>,
     /// Longer side of the image returned to you (default 1024, 0 = none).
     #[serde(default)]
     pub preview_size: Option<u32>,
-    /// settings: groups to return (engine, device, frame, resolution, region,
-    /// output, sampling, denoise, light_paths, color, passes). Default: all.
+    /// settings: groups to return (engine, device, frame, resolution, region, output, sampling, denoise, light_paths, color, passes).
     #[serde(default)]
     pub fields: Option<Vec<String>>,
     /// CPU or GPU (Cycles).
@@ -467,8 +452,7 @@ pub struct RenderArgs {
     /// configure: transparent background (film).
     #[serde(default)]
     pub film_transparent: Option<bool>,
-    /// Render only this normalized rectangle [x0, y0, x1, y1]
-    /// from the top-left; with configure [0, 0, 1, 1] clears it.
+    /// Render only [x0, y0, x1, y1] in 0..1 from the top-left; configure [0,0,1,1] clears.
     #[serde(default)]
     pub region: Option<[f32; 4]>,
     /// configure: colour management view transform, e.g. AgX, Filmic, Standard.
@@ -477,25 +461,19 @@ pub struct RenderArgs {
     /// configure: exposure in EV.
     #[serde(default)]
     pub exposure: Option<f32>,
-    /// configure: any other scene property by path, e.g.
-    /// {"render.use_motion_blur": false}.
+    /// configure: scene properties by path, e.g. {"render.use_motion_blur": false}.
     #[serde(default)]
     pub settings: Option<Map<String, Value>>,
-    /// Extra passes: z, mist, normal, position, vector, ao, diffuse_color,
-    /// glossy_color, emission, shadow, object_index, material_index,
-    /// cryptomatte_object|material|asset, denoising_albedo|normal, uv, light_groups.
+    /// z, mist, normal, position, vector, ao, diffuse_color, glossy_color, emission, shadow, object_index, material_index, cryptomatte_object|material|asset, denoising_albedo|normal, uv, light_groups.
     #[serde(default)]
     pub passes: Vec<String>,
-    /// exr_multilayer (default, one EXR with every pass) or png (one
-    /// viewable `<stem>_<pass>.png` per pass).
+    /// exr_multilayer (default) or png (`<stem>_<pass>.png`; depth and mist normalized, ids as colours with a legend).
     #[serde(default)]
     pub pass_format: Option<String>,
-    /// "auto": number rendered objects and materials for the index passes
-    /// and return the legend.
+    /// "auto": number objects and materials for the index passes; returns a legend.
     #[serde(default)]
     pub index_passes: Option<String>,
-    /// Cycles light groups, one pass each: per_light or per_collection
-    /// (plus "world").
+    /// Cycles light groups: per_light or per_collection (plus world).
     #[serde(default)]
     pub light_groups: Option<String>,
     /// Cameras to render as cells (names or globs such as "Cam*").
@@ -504,12 +482,10 @@ pub struct RenderArgs {
     /// Saved viewpoints to render as cells (names or globs).
     #[serde(default)]
     pub viewpoints: Vec<String>,
-    /// Keep a cell's or frame's existing output when it passes a size,
-    /// header and pixel-size check.
+    /// Keep an existing output that passes a header and size check.
     #[serde(default)]
     pub skip_existing: bool,
-    /// png, jpeg, exr, exr_multilayer, tiff, or mp4 (frames only). Default:
-    /// the scene's.
+    /// png, jpeg, exr, exr_multilayer, tiff, or mp4 (frames only).
     #[serde(default)]
     pub file_format: Option<String>,
     /// Bits per channel: 8 or 16 (png, tiff), 8 (jpeg, mp4), 16 or 32 (exr).
@@ -518,10 +494,10 @@ pub struct RenderArgs {
     /// With region: write only the region's pixels.
     #[serde(default)]
     pub crop_to_region: Option<bool>,
-    /// Extra tonemapped copies of the same render, in stops, e.g. [-1, 1].
+    /// Extra tonemapped copies in stops, e.g. [-1, 1].
     #[serde(default)]
     pub exposures: Vec<f64>,
-    /// image: show this pass PNG of the job instead of the beauty.
+    /// image: a pass PNG instead of the beauty.
     #[serde(default)]
     pub pass: Option<String>,
 }

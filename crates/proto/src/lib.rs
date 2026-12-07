@@ -5,6 +5,7 @@
 //! may interleave progress events with final results.
 
 pub mod args;
+pub mod files;
 pub mod render;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};

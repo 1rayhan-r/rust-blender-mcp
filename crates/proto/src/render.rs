@@ -1,6 +1,8 @@
 //! Render passes, output formats, output naming and file checks, shared by
 //! the server (background jobs) and the bridge (the renders themselves).
 
+use crate::args::RenderArgs;
+
 /// How a pass is turned into an 8/16-bit PNG when `pass_format=png`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PassKind {
@@ -32,6 +34,8 @@ pub struct PassSpec {
     pub cycles: Option<(&'static str, &'static str)>,
     pub eevee: Option<(&'static str, &'static str)>,
     pub kind: PassKind,
+    /// Names the render result gave this pass before Blender 5.0 (IndexOB, DiffCol, ...).
+    pub legacy: &'static [&'static str],
 }
 
 impl PassSpec {
@@ -41,6 +45,17 @@ impl PassSpec {
             Engine::Cycles => self.cycles,
             Engine::Eevee => self.eevee,
         }
+    }
+
+    /// Every layer name the pass may have in the render result, current
+    /// name first, then the names of older Blender versions.
+    pub fn layer_names(&self, engine: &str) -> Vec<&'static str> {
+        let mut out: Vec<&'static str> = Vec::new();
+        if let Some((_, layer)) = self.for_engine(engine) {
+            out.push(layer);
+            out.extend(self.legacy.iter().copied());
+        }
+        out
     }
 }
 
@@ -55,6 +70,7 @@ const fn pass(
         cycles,
         eevee,
         kind,
+        legacy: &[],
     }
 }
 
@@ -68,6 +84,12 @@ const fn both(
     pass(name, Some((prop, layer)), Some((prop, layer)), kind)
 }
 
+/// The same pass with the names older Blender versions gave it.
+const fn old(mut spec: PassSpec, legacy: &'static [&'static str]) -> PassSpec {
+    spec.legacy = legacy;
+    spec
+}
+
 /// Every pass `render passes` accepts, in the order they are documented.
 /// Verified against Blender 5.2: Cycles has no plain shadow pass (its
 /// shadow is the shadow catcher pass); EEVEE has no index, UV or denoising
@@ -78,42 +100,60 @@ pub static PASSES: &[PassSpec] = &[
     both("normal", "use_pass_normal", "Normal", PassKind::Normal),
     both("position", "use_pass_position", "Position", PassKind::Data),
     both("vector", "use_pass_vector", "Vector", PassKind::Data),
-    both(
-        "ao",
-        "use_pass_ambient_occlusion",
-        "Ambient Occlusion",
-        PassKind::Color,
+    old(
+        both(
+            "ao",
+            "use_pass_ambient_occlusion",
+            "Ambient Occlusion",
+            PassKind::Color,
+        ),
+        &["AO"],
     ),
-    both(
-        "diffuse_color",
-        "use_pass_diffuse_color",
-        "Diffuse Color",
-        PassKind::Color,
+    old(
+        both(
+            "diffuse_color",
+            "use_pass_diffuse_color",
+            "Diffuse Color",
+            PassKind::Color,
+        ),
+        &["DiffCol"],
     ),
-    both(
-        "glossy_color",
-        "use_pass_glossy_color",
-        "Glossy Color",
-        PassKind::Color,
+    old(
+        both(
+            "glossy_color",
+            "use_pass_glossy_color",
+            "Glossy Color",
+            PassKind::Color,
+        ),
+        &["GlossCol", "SpecCol", "Specular Color"],
     ),
-    both("emission", "use_pass_emit", "Emission", PassKind::Color),
+    old(
+        both("emission", "use_pass_emit", "Emission", PassKind::Color),
+        &["Emit"],
+    ),
     pass(
         "shadow",
         Some(("cycles.use_pass_shadow_catcher", "Shadow Catcher")),
         Some(("use_pass_shadow", "Shadow")),
         PassKind::Color,
     ),
-    pass(
-        "object_index",
-        Some(("use_pass_object_index", "Object Index")),
-        None,
-        PassKind::Index,
+    old(
+        pass(
+            "object_index",
+            Some(("use_pass_object_index", "Object Index")),
+            None,
+            PassKind::Index,
+        ),
+        &["IndexOB"],
     ),
-    pass(
-        "material_index",
-        Some(("use_pass_material_index", "Material Index")),
-        None,
-        PassKind::Index,
+    old(
+        pass(
+            "material_index",
+            Some(("use_pass_material_index", "Material Index")),
+            None,
+            PassKind::Index,
+        ),
+        &["IndexMA"],
     ),
     both(
         "cryptomatte_object",
@@ -350,7 +390,8 @@ pub fn check_depth(format: &FileFormat, depth: u8) -> Result<(), String> {
 }
 
 /// A file-name-safe version of a camera or viewpoint name: letters, digits,
-/// '-', '_' and '.' are kept, anything else becomes '_'.
+/// '-', '_' and '.' are kept, anything else becomes '_'. Names Windows keeps
+/// for devices (CON, NUL, COM1, ...) get a leading '_'.
 pub fn sanitize(name: &str) -> String {
     let s: String = name
         .trim()
@@ -363,13 +404,29 @@ pub fn sanitize(name: &str) -> String {
             }
         })
         .collect();
-    let s = s.trim_start_matches('.').to_string();
-    if s.is_empty() { "cell".into() } else { s }
+    let s = s.trim_matches('.').to_string();
+    if s.is_empty() {
+        "cell".into()
+    } else if is_device_name(&s) {
+        format!("_{s}")
+    } else {
+        s
+    }
+}
+
+/// True for the names Windows reserves for devices, with any extension.
+fn is_device_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    let numbered =
+        |p: &str| base.len() == 4 && base.starts_with(p) && base.as_bytes()[3].is_ascii_digit();
+    matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT")
 }
 
 /// One file stem per cell, unique even when names sanitize alike (case
-/// insensitive, for Windows and macOS file systems).
-pub fn cell_stems(names: &[String]) -> Vec<String> {
+/// insensitive, for Windows and macOS file systems). `suffixes` are the
+/// endings of the other files a cell writes (`_z`, `_passes`, `_ev+1`): no
+/// stem may equal another cell's stem plus one of them.
+pub fn cell_stems(names: &[String], suffixes: &[String]) -> Vec<String> {
     let mut used: Vec<String> = Vec::new();
     names
         .iter()
@@ -377,14 +434,227 @@ pub fn cell_stems(names: &[String]) -> Vec<String> {
             let base = sanitize(n);
             let mut stem = base.clone();
             let mut k = 2;
-            while used.iter().any(|u| u.eq_ignore_ascii_case(&stem)) {
+            let owned = |stem: &str| -> Vec<String> {
+                std::iter::once(stem.to_lowercase())
+                    .chain(suffixes.iter().map(|s| format!("{stem}{s}").to_lowercase()))
+                    .collect()
+            };
+            while owned(&stem).iter().any(|o| used.contains(o)) {
                 stem = format!("{base}_{k}");
                 k += 1;
             }
-            used.push(stem.clone());
+            used.extend(owned(&stem));
             stem
         })
         .collect()
+}
+
+/// The ending of every extra file a cell writes besides its beauty, for
+/// `cell_stems`: one per pass PNG label, `_passes` and one per exposure.
+pub fn derived_suffixes(
+    pass_labels: &[String],
+    passes_exr: bool,
+    exposures: &[f64],
+) -> Vec<String> {
+    pass_labels
+        .iter()
+        .map(|l| format!("_{}", sanitize(l)))
+        .chain(passes_exr.then(|| "_passes".to_string()))
+        .chain(exposures.iter().map(|e| exposure_suffix(*e)))
+        .collect()
+}
+
+/// A Cycles light group name Blender and EXR channel names both take.
+pub fn group_name(s: &str) -> String {
+    let n: String = s
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    if n.is_empty() { "group".into() } else { n }
+}
+
+/// One light group name per source name (a light or a collection), in
+/// order: sanitized, and unique ignoring case so that the pass files of
+/// two groups never share a name on Windows.
+pub fn group_names(bases: &[String]) -> Vec<String> {
+    let mut used: Vec<String> = Vec::new();
+    bases
+        .iter()
+        .map(|b| {
+            let base = group_name(b);
+            let mut name = base.clone();
+            let mut k = 2;
+            while used.iter().any(|u| u.eq_ignore_ascii_case(&name)) {
+                name = format!("{base}_{k}");
+                k += 1;
+            }
+            used.push(name.clone());
+            name
+        })
+        .collect()
+}
+
+/// Exposure steps as written to file names: rounded to 0.001 stops, without
+/// negative zero or repeats (1 and 1.0004 would be the same file).
+pub fn normalize_exposures(stops: &[f64]) -> Vec<f64> {
+    let mut out: Vec<f64> = Vec::new();
+    for ev in stops {
+        let r = (ev * 1000.0).round() / 1000.0 + 0.0;
+        if !out.contains(&r) {
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// A pass one view layer must have in the render result: its public name
+/// and the layer names it may have there, current name first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WantedPass {
+    pub pass: String,
+    pub view_layer: String,
+    pub candidates: Vec<String>,
+}
+
+/// The layers `<view layer>.<layer>.<channel>` of a render result.
+fn layers_of(channels: &[String], view_layer: &str) -> Vec<String> {
+    let prefix = format!("{view_layer}.");
+    let mut out: Vec<String> = Vec::new();
+    for ch in channels {
+        let Some(rest) = ch.strip_prefix(&prefix) else {
+            continue;
+        };
+        if let Some((layer, _)) = rest.rsplit_once('.')
+            && !out.iter().any(|l| l == layer)
+        {
+            out.push(layer.to_string());
+        }
+    }
+    out
+}
+
+/// Looks each wanted pass up in the channels of a render result. Returns
+/// the layer name found for every pass (None when it is not there) and a
+/// warning for each pass that is missing, naming what was looked for and
+/// what the result has instead.
+pub fn check_passes(
+    channels: &[String],
+    wanted: &[WantedPass],
+) -> (Vec<Option<String>>, Vec<String>) {
+    let mut found = Vec::new();
+    let mut warnings = Vec::new();
+    for w in wanted {
+        match find_layer(channels, &w.view_layer, &w.candidates) {
+            Some(i) => found.push(Some(w.candidates[i].clone())),
+            None => {
+                let has = layers_of(channels, &w.view_layer);
+                warnings.push(format!(
+                    "pass {} is not in the render result of view layer {} (looked for {}; it has {})",
+                    w.pass,
+                    w.view_layer,
+                    w.candidates.join(", "),
+                    if has.is_empty() {
+                        "no layers".to_string()
+                    } else {
+                        has.join(", ")
+                    }
+                ));
+                found.push(None);
+            }
+        }
+    }
+    (found, warnings)
+}
+
+/// The index in `candidates` of the first layer name the render result has:
+/// a channel named `<view layer>.<candidate>.<channel>`. Blender 5.0 gave
+/// the passes longer names (`Object Index` for `IndexOB`), so a pass has
+/// several candidates and the file decides which one it is.
+pub fn find_layer<S: AsRef<str>>(
+    channels: &[String],
+    view_layer: &str,
+    candidates: &[S],
+) -> Option<usize> {
+    candidates.iter().position(|c| {
+        let prefix = format!("{view_layer}.{}.", c.as_ref());
+        channels.iter().any(|ch| ch.starts_with(&prefix))
+    })
+}
+
+/// The file Blender writes for an absolute `path` when the format's
+/// extension is `expected` (".png"): the path itself when it ends in that
+/// extension in any case (".PNG", ".jpg.png"), another image extension
+/// replaced by it, and the extension appended otherwise. `is_image_ext`
+/// tells the image extensions of this Blender (".jpg" ...).
+pub fn resolve_still(path: &str, expected: &str, is_image_ext: impl Fn(&str) -> bool) -> String {
+    let name_start = path.rfind(['/', '\\']).map_or(0, |i| i + 1);
+    let dot = path[name_start..].rfind('.').filter(|d| *d > 0);
+    let Some(dot) = dot else {
+        return format!("{path}{expected}");
+    };
+    let ext = path[name_start + dot..].to_ascii_lowercase();
+    let same = ext == expected.to_ascii_lowercase()
+        || matches!(
+            (expected, ext.as_str()),
+            (".jpg", ".jpeg") | (".tif", ".tiff")
+        );
+    if same {
+        path.to_string()
+    } else if is_image_ext(&ext) {
+        format!("{}{expected}", &path[..name_start + dot])
+    } else {
+        format!("{path}{expected}")
+    }
+}
+
+/// The file of a movie output: the path with `.mp4` unless it has it.
+pub fn movie_path(path: &str) -> String {
+    if path.to_ascii_lowercase().ends_with(".mp4") {
+        path.to_string()
+    } else {
+        format!("{path}.mp4")
+    }
+}
+
+/// What `render start` fills in for a render without an output, under the
+/// temporary name `base`: the output (a file, a directory for several
+/// cells, a movie, or a prefix for frames) and the file format to ask for.
+pub fn start_defaults(base: &str, a: &RenderArgs) -> (String, Option<&'static str>) {
+    let multi = !a.cameras.is_empty() || !a.viewpoints.is_empty();
+    let movie = a
+        .file_format
+        .as_deref()
+        .and_then(|f| file_format(f).ok())
+        .is_some_and(|f| f.name == "mp4");
+    let png_passes = a
+        .pass_format
+        .as_deref()
+        .is_some_and(|f| f.trim().eq_ignore_ascii_case("png"));
+    // Passes go into a multilayer EXR, to which Blender adds the extension.
+    let exr_passes = (!a.passes.is_empty() || a.light_groups.is_some()) && !png_passes;
+    let output = if multi {
+        base.to_string()
+    } else if a.frames.is_some() && movie {
+        format!("{base}.mp4")
+    } else if a.frames.is_some() {
+        format!("{base}_")
+    } else if exr_passes {
+        base.to_string()
+    } else {
+        format!("{base}.png")
+    };
+    let format = (a.file_format.is_none() && !exr_passes).then_some("png");
+    (output, format)
+}
+
+/// The error for a frame range that ends before it starts, shared by the
+/// blocking render and the checks before a background one.
+pub fn check_frames([start, end, _]: [i32; 3]) -> Result<(), String> {
+    if end < start {
+        Err("frames: end is before start".into())
+    } else {
+        Ok(())
+    }
 }
 
 /// Joins a directory and a file name with a forward slash (Blender accepts
@@ -681,14 +951,17 @@ mod tests {
 
     #[test]
     fn cell_outputs_are_named_after_cameras() {
-        let stems = cell_stems(&names(&[
-            "Cam Front",
-            "Cam/Front",
-            "cam_front",
-            "Hall",
-            ".hidden",
-            "é 1",
-        ]));
+        let stems = cell_stems(
+            &names(&[
+                "Cam Front",
+                "Cam/Front",
+                "cam_front",
+                "Hall",
+                ".hidden",
+                "é 1",
+            ]),
+            &[],
+        );
         assert_eq!(
             stems,
             [
@@ -717,6 +990,233 @@ mod tests {
         assert_eq!(strip_ext("/a.b/render"), "/a.b/render");
         assert_eq!(strip_ext("/a/render.v2"), "/a/render.v2");
         assert_eq!(sanitize("  "), "cell");
+    }
+
+    #[test]
+    fn derived_names_are_reserved_in_cell_stems() {
+        // "Cam" writes Cam_z.png, Cam_passes.exr and Cam_ev+1.png: another
+        // cell may not be named like any of them.
+        let suffixes = derived_suffixes(&names(&["z"]), true, &[1.0]);
+        assert_eq!(suffixes, ["_z", "_passes", "_ev+1"]);
+        let stems = cell_stems(
+            &names(&["Cam", "Cam_z", "CAM_PASSES", "Cam_ev+1"]),
+            &suffixes,
+        );
+        assert_eq!(stems[0], "Cam");
+        for (i, a) in stems.iter().enumerate() {
+            for (j, b) in stems.iter().enumerate() {
+                for s in std::iter::once(String::new()).chain(suffixes.iter().cloned()) {
+                    if i != j {
+                        assert!(
+                            !format!("{a}{s}").eq_ignore_ascii_case(b),
+                            "{a}{s} is also the stem {b}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(cell_stems(&names(&["Cam", "Cam_z"]), &[]), ["Cam", "Cam_z"]);
+    }
+
+    #[test]
+    fn windows_device_names_are_not_used_as_file_names() {
+        for n in ["CON", "nul", "Aux.txt", "com1", "LPT9", "prn"] {
+            assert!(sanitize(n).starts_with('_'), "{n} -> {}", sanitize(n));
+        }
+        for n in ["COM", "COM10", "Console", "lpt", "CON_1"] {
+            assert_eq!(sanitize(n), n);
+        }
+        assert_eq!(sanitize("..."), "cell");
+        assert_eq!(sanitize(" .a. "), "a");
+        assert_eq!(
+            cell_stems(&names(&["CON", "_con"]), &[]),
+            ["_CON", "_con_2"]
+        );
+    }
+
+    #[test]
+    fn light_group_names_stay_distinct() {
+        let bases = names(&["Key Light", "Key_Light", "KEY-LIGHT", "world", "Fill"]);
+        assert_eq!(
+            group_names(&bases),
+            ["Key_Light", "Key_Light_2", "KEY_LIGHT_3", "world", "Fill"]
+        );
+        assert_eq!(group_names(&names(&["", "!"])), ["group", "_"]);
+    }
+
+    #[test]
+    fn exposures_are_rounded_deduplicated_and_named() {
+        assert_eq!(
+            normalize_exposures(&[1.0, 1.0004, -0.0001, 0.0, -1.5, 0.3333]),
+            [1.0, 0.0, -1.5, 0.333]
+        );
+        assert_eq!(exposure_suffix(0.3333), "_ev+0.333");
+        assert_eq!(exposure_suffix(1.0004), "_ev+1");
+        assert_eq!(exposure_suffix(-0.0004), "_ev+0");
+        assert_eq!(exposure_suffix(-2.25), "_ev-2.25");
+    }
+
+    fn channels(list: &[&str]) -> Vec<String> {
+        names(list)
+    }
+
+    fn wanted(pass: &str, layer: &str, candidates: &[&str]) -> WantedPass {
+        WantedPass {
+            pass: pass.into(),
+            view_layer: layer.into(),
+            candidates: names(candidates),
+        }
+    }
+
+    #[test]
+    fn pass_aliases_cover_both_blender_generations() {
+        let get = |n: &str| PASSES.iter().find(|p| p.name == n).unwrap();
+        assert_eq!(
+            get("object_index").layer_names("CYCLES"),
+            ["Object Index", "IndexOB"]
+        );
+        assert_eq!(
+            get("material_index").layer_names("CYCLES"),
+            ["Material Index", "IndexMA"]
+        );
+        assert_eq!(
+            get("diffuse_color").layer_names("CYCLES")[..2],
+            ["Diffuse Color", "DiffCol"]
+        );
+        assert_eq!(get("glossy_color").layer_names("CYCLES")[1], "GlossCol");
+        assert_eq!(get("emission").layer_names("CYCLES"), ["Emission", "Emit"]);
+        assert_eq!(get("ao").layer_names("CYCLES")[1], "AO");
+        // A pass without an older name has one candidate.
+        assert_eq!(get("z").layer_names("CYCLES"), ["Depth"]);
+    }
+
+    #[test]
+    fn a_pass_is_found_under_its_current_or_its_old_name() {
+        let new5 = channels(&["ViewLayer.Object Index.X", "ViewLayer.Depth.Z"]);
+        let old4 = channels(&["ViewLayer.IndexOB.X", "ViewLayer.Depth.Z"]);
+        let cand = ["Object Index", "IndexOB"];
+        assert_eq!(find_layer(&new5, "ViewLayer", &cand), Some(0));
+        assert_eq!(find_layer(&old4, "ViewLayer", &cand), Some(1));
+        assert_eq!(find_layer(&old4, "Other", &cand), None);
+        // A layer name that only starts alike is not the layer.
+        let near = channels(&["ViewLayer.Object Index2.X"]);
+        assert_eq!(find_layer(&near, "ViewLayer", &cand), None);
+
+        let w = [
+            wanted("object_index", "ViewLayer", &cand),
+            wanted("z", "ViewLayer", &["Depth"]),
+        ];
+        let (found, warnings) = check_passes(&old4, &w);
+        assert_eq!(
+            found,
+            [Some("IndexOB".to_string()), Some("Depth".to_string())]
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_missing_pass_is_a_warning_naming_what_the_result_has() {
+        let has = channels(&["VL.Combined.R", "VL.Depth.Z", "VL.Depth.W", "Other.Mist.Z"]);
+        let w = [
+            wanted("mist", "VL", &["Mist"]),
+            wanted("z", "VL", &["Depth"]),
+        ];
+        let (found, warnings) = check_passes(&has, &w);
+        assert_eq!(found, [None, Some("Depth".to_string())]);
+        assert_eq!(warnings.len(), 1);
+        let msg = &warnings[0];
+        assert!(
+            msg.contains("pass mist") && msg.contains("view layer VL"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("looked for Mist") && msg.contains("Combined, Depth"),
+            "{msg}"
+        );
+        let (_, none) = check_passes(&[], &w[..1]);
+        assert!(none[0].contains("no layers"), "{none:?}");
+    }
+
+    #[test]
+    fn still_names_keep_the_requested_file() {
+        let img = |e: &str| matches!(e, ".png" | ".jpg" | ".jpeg" | ".exr" | ".tif" | ".tiff");
+        // The extension of the format is kept as written, in any case.
+        assert_eq!(
+            resolve_still("/tmp/shot.jpg.png", ".png", img),
+            "/tmp/shot.jpg.png"
+        );
+        assert_eq!(
+            resolve_still("/tmp/shot.jpg.PNG", ".png", img),
+            "/tmp/shot.jpg.PNG"
+        );
+        assert_eq!(
+            resolve_still("/tmp/a.b.c/shot.Png", ".png", img),
+            "/tmp/a.b.c/shot.Png"
+        );
+        assert_eq!(
+            resolve_still("C:\\out\\shot.JPEG", ".jpg", img),
+            "C:\\out\\shot.JPEG"
+        );
+        assert_eq!(
+            resolve_still("/tmp/shot.tiff", ".tif", img),
+            "/tmp/shot.tiff"
+        );
+        // Another image extension is replaced, anything else is appended to.
+        assert_eq!(resolve_still("/tmp/shot.jpg", ".png", img), "/tmp/shot.png");
+        assert_eq!(
+            resolve_still("/tmp/shot.v2", ".png", img),
+            "/tmp/shot.v2.png"
+        );
+        assert_eq!(resolve_still("/tmp/shot", ".png", img), "/tmp/shot.png");
+        assert_eq!(resolve_still("/tmp.d/shot", ".png", img), "/tmp.d/shot.png");
+        assert_eq!(resolve_still("/tmp/.png", ".png", img), "/tmp/.png.png");
+    }
+
+    #[test]
+    fn frame_ranges_are_checked_once_for_both_renders() {
+        assert!(check_frames([1, 1, 1]).is_ok());
+        assert!(check_frames([1, 250, 5]).is_ok());
+        assert_eq!(
+            check_frames([5, 1, 1]).unwrap_err(),
+            "frames: end is before start"
+        );
+        assert_eq!(movie_path("/o/m"), "/o/m.mp4");
+        assert_eq!(movie_path("/o/m.MP4"), "/o/m.MP4");
+    }
+
+    #[test]
+    fn start_defaults_name_frames_and_movies() {
+        let args = |json: &str| -> RenderArgs { serde_json::from_str(json).unwrap() };
+        let base = "/tmp/bmcp_1";
+        let d = |json: &str| start_defaults(base, &args(json));
+        assert_eq!(
+            d(r#"{"action":"start"}"#),
+            ("/tmp/bmcp_1.png".into(), Some("png"))
+        );
+        assert_eq!(
+            d(r#"{"action":"start","frames":[1,3,1]}"#),
+            ("/tmp/bmcp_1_".into(), Some("png"))
+        );
+        assert_eq!(
+            d(r#"{"action":"start","frames":[1,3,1],"file_format":"mp4"}"#),
+            ("/tmp/bmcp_1.mp4".into(), None)
+        );
+        assert_eq!(
+            d(r#"{"action":"start","cameras":["*"]}"#),
+            ("/tmp/bmcp_1".into(), Some("png"))
+        );
+        assert_eq!(
+            d(r#"{"action":"start","passes":["z"]}"#),
+            ("/tmp/bmcp_1".into(), None)
+        );
+        assert_eq!(
+            d(r#"{"action":"start","passes":["z"],"pass_format":"PNG"}"#),
+            ("/tmp/bmcp_1.png".into(), Some("png"))
+        );
+        assert_eq!(
+            d(r#"{"action":"start","file_format":"jpeg"}"#),
+            ("/tmp/bmcp_1.png".into(), None)
+        );
     }
 
     fn png_bytes(w: u32, h: u32, complete: bool) -> (Vec<u8>, Vec<u8>) {
