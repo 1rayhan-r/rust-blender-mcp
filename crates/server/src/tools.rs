@@ -653,7 +653,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Objects without a script: create primitives, lights, cameras, empties, text, curves from points and collection instances; transform (yaw_only keeps objects upright); duplicate; delete; parent; join; apply transforms; move the origin; move to a collection; select; show or hide; rename; convert to mesh; drop onto the surface below; drape onto chosen surface objects (rigidly by origin or lowest point, optionally tilted to the surface normal, or vertex by vertex); set or remove custom properties. shared_policy decides what apply, origin, convert and join do to data shared with other objects. Takes names or globs. One undo step."
+        description = "Objects without a script: create primitives, lights, cameras, empties, text, curves from points and collection instances; transform (yaw_only keeps objects upright); duplicate; delete; parent; join; apply transforms; move the origin; move to a collection; select; show or hide; rename; convert to mesh; drop onto the surface below; drape onto chosen surface objects (rigidly by origin or lowest point, optionally tilted to the surface normal, or vertex by vertex); scatter seeded copies (linked by default) over surface meshes, avoiding exclude footprints, with structured placement data; set or remove custom properties. shared_policy decides what apply, origin, convert and join do to data shared with other objects. Takes names or globs. One undo step."
     )]
     async fn object(
         &self,
@@ -789,12 +789,20 @@ impl BlenderServer {
         });
         let describe = |c: &crate::client::Client| {
             (
-                instance_line(
-                    c.info.pid,
-                    &c.ack.blender_version,
-                    &c.ack.bridge_version,
-                    c.ack.headless,
-                    &c.ack.capabilities,
+                format!(
+                    "{}{}",
+                    instance_line(
+                        c.info.pid,
+                        &c.ack.blender_version,
+                        &c.ack.bridge_version,
+                        c.ack.headless,
+                        &c.ack.capabilities,
+                    ),
+                    match (&c.remote, &c.info.tcp) {
+                        (Some(addr), _) => format!(" | remote tcp {addr}"),
+                        (None, Some(addr)) => format!(" | also on tcp {addr}"),
+                        (None, None) => String::new(),
+                    }
                 ),
                 instance_json(
                     c.info.pid,
@@ -813,6 +821,18 @@ impl BlenderServer {
             result
         };
         Ok(match args.action {
+            SessionAction::List if self.sessions.cfg.remote.is_some() => {
+                match self.sessions.client().await {
+                    Ok(c) => {
+                        let (line, _) = describe(&c);
+                        text_result(format!(
+                            "* {line}
+(* = active)"
+                        ))
+                    }
+                    Err(e) => error_result(format!("{e:#}")),
+                }
+            }
             SessionAction::List => {
                 let active = self.sessions.active_pid().await;
                 let found = discover();

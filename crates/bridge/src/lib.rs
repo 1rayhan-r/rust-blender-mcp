@@ -67,6 +67,7 @@ fn start_inner(py: Python<'_>, headless: bool) -> PyResult<String> {
             .iter()
             .map(|c| c.to_string())
             .collect(),
+        tcp: started.shared.tcp.map(|a| a.to_string()),
     };
     std::fs::write(
         &info_path,
@@ -145,8 +146,12 @@ fn serve_forever(py: Python<'_>, exit_when_orphaned: bool) -> PyResult<()> {
 fn status() -> String {
     match lock(&RUNTIME).as_ref() {
         Some(rt) => format!(
-            "running on {} ({} connection(s))",
+            "running on {}{} ({} connection(s))",
             rt.shared.pipe,
+            rt.shared
+                .tcp
+                .map(|a| format!(" and tcp {a}"))
+                .unwrap_or_default(),
             rt.shared.connections.load(Ordering::SeqCst)
         ),
         None => "stopped".into(),
