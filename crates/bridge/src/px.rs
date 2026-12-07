@@ -138,6 +138,11 @@ pub fn foreach_get_i32(coll: &Obj<'_>, attr: &str, n: usize) -> PyResult<Vec<i32
         .or_else(|_| foreach_get_raw(coll, attr, n, int_format(attr, false)))
 }
 
+/// 16-bit integer properties (the custom normal attribute of a mesh).
+pub fn foreach_get_i16(coll: &Obj<'_>, attr: &str, n: usize) -> PyResult<Vec<i16>> {
+    foreach_get_raw(coll, attr, n, "h")
+}
+
 pub fn foreach_get_bool(coll: &Obj<'_>, attr: &str, n: usize) -> PyResult<Vec<u8>> {
     foreach_get_raw(coll, attr, n, "?")
 }

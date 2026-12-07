@@ -3,7 +3,7 @@
 //! data. Used by file action=dedupe and by the heavy report.
 
 use crate::ops::nodes::{is_id_pointer, socket_value_attr};
-use crate::px::{Obj, Px, foreach_get_bool, foreach_get_f32, foreach_get_i32};
+use crate::px::{Obj, Px, foreach_get_bool, foreach_get_f32, foreach_get_i16, foreach_get_i32};
 use bmcp_geom::{Fnv, MeshIdentity, MeshKeyInput, mesh_bytes, mesh_identity};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -453,6 +453,8 @@ pub fn image_key(py: Python<'_>, img: &Obj<'_>) -> PyResult<ImageKey> {
 /// state (per UV map before 5.0: `.vs.` and `.es.` prefixes).
 const OWN_ATTRIBUTES: &[&str] = &[
     "position",
+    // The custom normals are read through corner_normals.
+    "custom_normal",
     "material_index",
     "sharp_face",
     ".edge_verts",
@@ -489,7 +491,11 @@ fn attribute_bytes(attr: &Obj<'_>) -> PyResult<Option<Vec<u8>>> {
         "QUATERNION" => floats("value", 4),
         "FLOAT4X4" => floats("value", 16),
         "INT" | "INT8" => ints(1),
-        "INT32_2D" | "INT16_2D" => ints(2),
+        "INT32_2D" => ints(2),
+        "INT16_2D" => {
+            let v = foreach_get_i16(&data, "value", n * 2)?;
+            Ok(Some(v.iter().flat_map(|x| x.to_le_bytes()).collect()))
+        }
         "BOOLEAN" => Ok(Some(foreach_get_bool(&data, "value", n)?)),
         _ => Ok(None),
     }

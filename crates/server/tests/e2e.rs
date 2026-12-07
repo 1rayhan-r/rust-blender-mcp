@@ -4625,7 +4625,9 @@ stone('Stone.001')
 stone('Stone.002', lambda m, r, c: setattr(r.color_ramp.elements[0], 'color', (1, 0, 0, 1)))
 stone('Stone.003', lambda m, r, c: c.mapping.curves[3].points.new(0.5, 0.8))
 stone('Stone.004', lambda m, r, c: m.node_tree.nodes['Principled BSDF'].inputs['Roughness'].keyframe_insert('default_value', frame=1))
-stone('Stone.005', lambda m, r, c: m.__setitem__('lod', 2))
+def set_lod(m, r, c):
+    m['lod'] = 2
+stone('Stone.005', set_lod)
 "#}),
     );
     let tex = before.to_str().unwrap().replace('\\', "/");
