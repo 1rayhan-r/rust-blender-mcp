@@ -521,7 +521,7 @@ pub fn delete(py: Python<'_>, a: &ObjectArgs, objs: &[Obj<'_>]) -> OpResult {
 /// Custom property remembering the display type a proxy replaced.
 const PROXY_DISPLAY: &str = "_bmcp_proxy_display";
 /// Name of the viewport-only Decimate modifier a proxy adds.
-const PROXY_MODIFIER: &str = "Proxy Decimate";
+pub(crate) const PROXY_MODIFIER: &str = "Proxy Decimate";
 
 /// object action=proxy: lighter viewport drawing, renders unchanged.
 pub fn proxy(a: &ObjectArgs, objs: &[Obj<'_>]) -> OpResult {

@@ -6,10 +6,12 @@
 use crate::error::OpResult;
 use crate::lookup;
 use crate::ops::dedupe;
-use crate::ops::inventory::{census, image_mem, mesh_print, render_extra_levels, used_images};
+use crate::ops::identity::mesh_print;
+use crate::ops::inventory::{census, check_cancel, image_mem, render_extra_levels, used_images};
+use crate::ops::object_admin::PROXY_MODIFIER;
 use crate::ops::scene::mesh_counts;
 use crate::px::{Obj, Px, bpy};
-use bmcp_geom::{human_bytes as mb, megabytes, render_bytes, subdivision_factor};
+use bmcp_geom::{Fnv, human_bytes as mb, megabytes, render_bytes, subdivision_factor};
 use bmcp_proto::{CheckArgs, Reply};
 use pyo3::prelude::*;
 use serde_json::{Value, json};
@@ -70,6 +72,19 @@ struct Row {
     /// Own triangles at render subdivision levels (estimated).
     render: u64,
     evaluated: bool,
+    /// Ratio of a viewport-only proxy Decimate: own is what the viewport
+    /// shows, render and the totals count the object unproxied.
+    proxy: Option<f64>,
+}
+
+/// The ratio of the viewport-only Decimate that `object proxy` adds, if the
+/// object has one that is on.
+fn proxy_ratio(o: &Obj<'_>) -> PyResult<Option<f64>> {
+    let m = o.g("modifiers")?.call_method1("get", (PROXY_MODIFIER,))?;
+    if m.is_none() || m.string("type")? != "DECIMATE" || !m.b("show_viewport")? {
+        return Ok(None);
+    }
+    Ok(Some(m.f("ratio")?).filter(|r| *r > 0.0 && *r <= 1.0))
 }
 
 pub fn run(py: Python<'_>, a: &CheckArgs) -> OpResult {
@@ -105,7 +120,8 @@ pub fn run(py: Python<'_>, a: &CheckArgs) -> OpResult {
     let mut render_only = Vec::new();
     let mut coincident: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut extra_render_tris = 0u64;
-    for o in &objects {
+    for (step, o) in objects.iter().enumerate() {
+        check_cancel(step, 128)?;
         let name = o.string("name")?;
         if scope.as_ref().is_some_and(|s| !s.contains(&name)) {
             continue;
@@ -114,15 +130,19 @@ pub fn run(py: Python<'_>, a: &CheckArgs) -> OpResult {
         let weight = census.objects.get(&name);
         let is_mesh = kind == "MESH";
         let extra = if is_mesh { render_extra_levels(o)? } else { 0 };
+        let proxy = if is_mesh { proxy_ratio(o)? } else { None };
         let row = match weight {
             Some(w) => Row {
-                render: (w.own_tris as f64 * subdivision_factor(0, extra)) as u64,
+                // A proxy hides triangles only in the viewport: count them back.
+                render: (w.own_tris as f64 / proxy.unwrap_or(1.0) * subdivision_factor(0, extra))
+                    as u64,
                 own: w.own_tris,
                 instanced: w.instanced_tris,
                 instances: w.instances,
                 name: name.clone(),
                 kind: kind.clone(),
                 evaluated: true,
+                proxy,
             },
             None => {
                 // Not evaluated (hidden): the base mesh at render levels.
@@ -146,6 +166,7 @@ pub fn run(py: Python<'_>, a: &CheckArgs) -> OpResult {
                     name: name.clone(),
                     kind: kind.clone(),
                     evaluated: false,
+                    proxy: None,
                 }
             }
         };
@@ -189,7 +210,9 @@ pub fn run(py: Python<'_>, a: &CheckArgs) -> OpResult {
                 let h = match prints.get(&mesh_name) {
                     Some(h) => *h,
                     None => {
-                        let h = mesh_print(&d)?.hash;
+                        let h = mesh_print(&d)?
+                            .map(|p| p.hash())
+                            .unwrap_or_else(|_| Fnv::default().str(&mesh_name).finish());
                         prints.insert(mesh_name, h);
                         h
                     }
@@ -326,6 +349,11 @@ pub fn run(py: Python<'_>, a: &CheckArgs) -> OpResult {
         }
         if r.render > r.own {
             line.push_str(&format!(", ~{} at render", count(r.render + r.instanced)));
+        }
+        if let Some(p) = r.proxy {
+            line.push_str(&format!(
+                " [viewport proxy decimate {p}: counted unproxied at render]"
+            ));
         }
         out.push_str(&line);
         out.push('\n');
@@ -536,6 +564,7 @@ pub fn run(py: Python<'_>, a: &CheckArgs) -> OpResult {
                 "name": r.name, "type": r.kind, "tris": r.own, "instanced_tris": r.instanced,
                 "instances": r.instances, "total_tris": r.own + r.instanced,
                 "render_tris": r.render + r.instanced, "evaluated": r.evaluated,
+                "proxy_ratio": r.proxy,
             })
         })
         .collect();

@@ -146,11 +146,7 @@ pub struct ExecArgs {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SceneArgs {
-    /// Per-object columns. Any of: loc, rot, scale, dims, geo, mats, mods,
-    /// parent, coll, vis, data, anim, matrix, props, light, cam, tris
-    /// (evaluated), inst (what it instances). Default: loc, dims, geo, mats,
-    /// mods, parent. matrix, props, light, cam, tris and inst also come back
-    /// as structured data.
+    /// Columns: loc, rot, scale, dims, geo, mats, mods, parent, coll, vis, data, anim, and as data too matrix, props, light, cam, tris, inst. Default: loc, dims, geo, mats, mods, parent.
     #[serde(default)]
     pub fields: Vec<String>,
     /// Only objects whose name matches this glob (case-insensitive), e.g. "Wall*".
@@ -192,8 +188,7 @@ pub struct SceneArgs {
     /// "" to clear it.
     #[serde(default)]
     pub material_override: Option<String>,
-    /// List the evaluated instances (instancer, prototype, world matrix,
-    /// collection) instead of objects, paged with limit and offset.
+    /// List the evaluated instances instead of objects, paged (limit at most 1000).
     #[serde(default)]
     pub instances: bool,
 }
@@ -544,13 +539,9 @@ pub enum CheckProfile {
     /// Scene-wide health audit: missing images/libraries, texture color spaces,
     /// empty material slots, viewport-vs-render visibility mismatches, and orphans.
     Scene,
-    /// What makes the scene heavy to render: the top objects by evaluated
-    /// triangles including the instances they make, totals, texture memory
-    /// per image, identical meshes that are not shared (with the memory
-    /// dedupe would recover), coincident duplicate objects (same data and
-    /// transform), render subdivision above max_subdiv, heavy objects that
-    /// are hidden in the viewport but still render, modifiers enabled for
-    /// render only, and an estimate of the render memory.
+    /// What makes the scene heavy to render: top objects by triangles with
+    /// instances (proxies counted unproxied), textures, duplicate meshes and
+    /// images, coincident objects, subdivision, hidden heavy objects, memory.
     Heavy,
 }
 
@@ -565,14 +556,13 @@ pub struct CheckArgs {
     /// Check the mesh as exported, with modifiers applied (default true).
     #[serde(default)]
     pub evaluated: Option<bool>,
-    /// Triangle budget per object, overriding the profile's; for heavy, the
-    /// count above which an object is heavy (default 100000).
+    /// Triangle budget per object, overriding the profile's (heavy: 100000).
     #[serde(default)]
     pub max_tris: Option<usize>,
-    /// For heavy: how many objects, images and groups to list (default 20).
+    /// For heavy: list length (default 20).
     #[serde(default)]
     pub top: Option<usize>,
-    /// For heavy: render subdivision levels above this are reported (default 2).
+    /// For heavy: report render subdivision above this (default 2).
     #[serde(default)]
     pub max_subdiv: Option<u32>,
 }
@@ -776,12 +766,10 @@ pub enum FileAction {
     /// SHA-256; with cold_reopen, also open it in a separate background
     /// Blender and report what it contains. Changes nothing.
     Validate,
-    /// Merge identical datablocks into one shared datablock and remap their
-    /// users: meshes with the same geometry, UVs, normals and material
-    /// slots; images of the same file (or packed data) with the same colour
-    /// space; and numbered copies of a material ("Wood.001") whose settings
-    /// and node tree match the original. Reports what merges and the memory
-    /// saved; dry_run=true only plans.
+    /// Merge identical datablocks, remapping users: meshes identical element
+    /// for element, images of one file or packed bytes, numbered material
+    /// copies ("Wood.001") with the same node tree. What is not provably
+    /// identical stays and is reported. dry_run only plans.
     Dedupe,
 }
 
@@ -813,7 +801,7 @@ pub struct FileArgs {
     /// For relink: directories to search recursively for missing assets.
     #[serde(default)]
     pub roots: Vec<String>,
-    /// For relink, purge and dedupe: report planned changes without modifying the scene.
+    /// For relink, purge and dedupe: report planned changes only.
     #[serde(default)]
     pub dry_run: bool,
     /// For relink: pack newly resolved images into the .blend file.
@@ -874,7 +862,7 @@ pub struct FileArgs {
     /// export they override the preset and the typed fields.
     #[serde(default)]
     pub options: Map<String, Value>,
-    /// For dedupe: which datablocks to merge: meshes, images, materials (default all).
+    /// For dedupe: meshes, images, materials (default all).
     #[serde(default)]
     pub kinds: Vec<String>,
 }
@@ -944,12 +932,8 @@ pub enum ObjectAction {
     Transform,
     /// Copy objects (with their own data unless linked=true).
     Duplicate,
-    /// Delete objects. dry_run lists them and every reference to them
-    /// (children, modifiers, constraints, Geometry Nodes inputs, instanced
-    /// collections, drivers, scene camera); include_children deletes children
-    /// too; mode delete_data (default) also removes data nothing else uses,
-    /// unlink only takes the objects out of every collection, keeping them
-    /// and their data so references stay valid.
+    /// Delete objects. dry_run lists references; include_children; mode unlink
+    /// keeps them and their data. Children that stay are unparented in place.
     Delete,
     /// Parent objects to `parent` keeping their place; parent="" clears it.
     Parent,
@@ -959,12 +943,9 @@ pub enum ObjectAction {
     Apply,
     /// Move the origin: origin = geometry, bottom, center_of_mass, cursor or [x, y, z].
     Origin,
-    /// Organise collections with options.mode: move (default; objects into
-    /// `collection`, created if missing), link, unlink, exclude (in the
-    /// active view layer, options.exclude), create (a new collection under
-    /// `parent`), rename (to `name`), reparent (under `parent`) or flags.
-    /// options.hide_render, hide_viewport and hide_select set the
-    /// collection's own flags with any mode.
+    /// Collections, by options.mode: move (default; created if missing), link,
+    /// unlink, exclude, create/reparent (under `parent`), rename (to `name`),
+    /// flags (options.hide_render, hide_viewport, hide_select, in any mode).
     Collection,
     /// Make these the selection, the first one active.
     Select,
@@ -984,10 +965,8 @@ pub enum ObjectAction {
     /// (count, seed, scale_range, yaw_range, min_spacing, exclude,
     /// align_normal). Copies share their data unless linked=false.
     Scatter,
-    /// Make objects light in the viewport only, renders unchanged:
-    /// options.display (bounds, default, or wire) sets how they are drawn,
-    /// or options.decimate (a ratio in (0, 1)) adds a viewport-only Decimate
-    /// modifier to meshes. options.clear=true restores them.
+    /// Lighter viewport, same render: options.display (bounds, wire) or
+    /// options.decimate (ratio 0-1; export, measure and tris see it too); options.clear=true restores.
     Proxy,
 }
 
@@ -1025,13 +1004,10 @@ pub struct ObjectArgs {
     /// body, ...). For apply and convert: operator options.
     #[serde(default)]
     pub options: Map<String, Value>,
-    /// For parent: the new parent object. For collection create and
-    /// reparent: the parent collection (default the scene collection).
+    /// The new parent object (parent) or parent collection (collection create, reparent).
     #[serde(default)]
     pub parent: Option<String>,
-    /// Target collection, created if missing. For scatter the default is
-    /// "Scatter". For collection create, rename, reparent and flags: the
-    /// collection to make or change.
+    /// Target collection, created if missing (scatter: "Scatter"); for create, rename, reparent, flags the one to change.
     #[serde(default)]
     pub collection: Option<String>,
     /// For create: an existing material to assign.
@@ -1072,8 +1048,7 @@ pub struct ObjectArgs {
     /// For drape: rigid_origin (default, the origin goes onto the surface),
     /// rigid_contact (the lowest point touches the surface), or
     /// vertex_project (every vertex follows the surface along -Z, keeping
-    /// its height above the object's bottom). For delete: delete_data
-    /// (default) or unlink (takes them out of every collection, keeping them).
+    /// its height above the object's bottom). For delete: delete_data or unlink.
     #[serde(default)]
     pub mode: Option<String>,
     /// For drape: extra height above the surface in metres.
@@ -1102,10 +1077,10 @@ pub struct ObjectArgs {
     /// For scatter: minimum distance in XY between two placed copies.
     #[serde(default)]
     pub min_spacing: Option<f64>,
-    /// For delete: list what would go and every reference to it, deleting nothing.
+    /// For delete: only list what goes and what refers to it.
     #[serde(default)]
     pub dry_run: bool,
-    /// For delete: also delete children, recursively (default: they stay, unparented).
+    /// For delete: delete the children too.
     #[serde(default)]
     pub include_children: bool,
 }
@@ -1813,14 +1788,13 @@ pub struct MeasureArgs {
     /// For check: check the mesh as exported, with modifiers applied (default true).
     #[serde(default)]
     pub evaluated: Option<bool>,
-    /// For check: triangle budget per object, overriding the profile's; for
-    /// heavy, the count above which an object is heavy (default 100000).
+    /// For check: triangle budget per object, overriding the profile's (heavy: 100000).
     #[serde(default)]
     pub max_tris: Option<usize>,
-    /// For check heavy: how many objects, images and groups to list (default 20).
+    /// For check heavy: list length (default 20).
     #[serde(default)]
     pub top: Option<usize>,
-    /// For check heavy: render subdivision levels above this are reported (default 2).
+    /// For check heavy: report render subdivision above this (default 2).
     #[serde(default)]
     pub max_subdiv: Option<u32>,
 }

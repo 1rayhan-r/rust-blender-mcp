@@ -34,155 +34,121 @@ impl Fnv {
     }
 }
 
-/// Positions closer than this (0.01 mm in metres) count as equal.
-pub const POSITION_STEP: f64 = 1e-5;
-/// UV coordinates closer than this count as equal.
-pub const UV_STEP: f64 = 1e-6;
-/// Custom normal components closer than this count as equal.
-pub const NORMAL_STEP: f64 = 1e-4;
-
-fn q(v: f32, step: f64) -> i64 {
-    (v as f64 / step).round() as i64
-}
-
-/// The buffers of one mesh that decide how it renders, in Blender's layout.
+/// The buffers of one mesh that decide how it looks and behaves, in
+/// Blender's layout and element order.
 #[derive(Default)]
 pub struct MeshKeyInput<'a> {
-    /// xyz per vertex.
+    /// xyz per vertex, loose vertices included.
     pub positions: &'a [f32],
     /// Two vertex indices per edge.
     pub edges: &'a [i32],
-    /// One flag per edge (sharp_edge), if the mesh has them.
-    pub sharp_edges: Option<&'a [u8]>,
     /// Vertex index per face corner.
     pub corner_verts: &'a [i32],
+    /// Edge index per face corner.
+    pub corner_edges: &'a [i32],
     /// First corner of each face.
     pub face_starts: &'a [i32],
-    /// Material slot index per face (empty: all 0).
+    /// Material slot index per face.
     pub face_materials: &'a [i32],
-    /// Smooth-shading flag per face (empty: all flat).
+    /// Smooth-shading flag per face.
     pub face_smooth: &'a [u8],
     /// UV layers in order: name and uv per face corner.
     pub uv_layers: &'a [(String, Vec<f32>)],
     /// Custom normals, xyz per face corner, when the mesh has them.
     pub corner_normals: Option<&'a [f32]>,
-    /// Other attributes: name and raw data, hashed in element order.
-    pub extra: &'a [(String, Vec<u8>)],
+    /// Every other attribute: "name:domain:type" and its raw data, by name.
+    pub attributes: &'a [(String, Vec<u8>)],
+    /// Mesh settings, custom properties and the like, as text.
+    pub settings: &'a str,
 }
 
-/// The corner range of face i.
-fn face_range(m: &MeshKeyInput<'_>, i: usize) -> std::ops::Range<usize> {
-    let start = m.face_starts[i].max(0) as usize;
-    let end = m
-        .face_starts
-        .get(i + 1)
-        .map(|s| *s as usize)
-        .unwrap_or(m.corner_verts.len());
-    start.min(m.corner_verts.len())..end.clamp(start, m.corner_verts.len())
+/// Everything that makes one mesh what it is, as named byte blobs in element
+/// order. Two meshes are the same only when every blob is the same, byte for
+/// byte: no tolerance, no reordering, so anything that depends on element
+/// order (vertex parents, hooks, index-based nodes, caches) cannot tell them
+/// apart. The hash only buckets candidates; `difference` decides.
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct MeshIdentity {
+    parts: Vec<(String, Vec<u8>)>,
 }
 
-fn position_key(m: &MeshKeyInput<'_>, v: usize, h: &mut Fnv) {
-    for k in 0..3 {
-        let x = m.positions.get(v * 3 + k).copied().unwrap_or(f32::NAN);
-        h.i64(q(x, POSITION_STEP));
+impl MeshIdentity {
+    pub fn add(&mut self, name: &str, bytes: Vec<u8>) -> &mut Self {
+        self.parts.push((name.to_string(), bytes));
+        self
     }
-}
 
-/// The rotation of a cyclic sequence that reads smallest, so a face hashes
-/// the same whichever corner it starts at (its winding is kept).
-fn min_rotation(seq: &[u64]) -> Vec<u64> {
-    let n = seq.len();
-    let mut best = 0;
-    for r in 1..n {
-        let cmp = (0..n)
-            .map(|i| seq[(r + i) % n].cmp(&seq[(best + i) % n]))
-            .find(|o| o.is_ne());
-        if cmp == Some(std::cmp::Ordering::Less) {
-            best = r;
-        }
+    pub fn add_f32(&mut self, name: &str, v: &[f32]) -> &mut Self {
+        self.add(
+            name,
+            v.iter().flat_map(|x| x.to_bits().to_le_bytes()).collect(),
+        )
     }
-    (0..n).map(|i| seq[(best + i) % n]).collect()
-}
 
-/// A fingerprint of a mesh that does not depend on the order of its
-/// vertices, edges or faces, nor on which corner a face starts at: two
-/// meshes with the same hash look and render the same (positions within
-/// 0.01 mm, same UVs, normals, smoothing, material indices and
-/// attributes). It is computed in the mesh's own space, so where the objects
-/// that use it are placed does not matter. Material slots are not included:
-/// combine them with the hash when they matter.
-pub fn mesh_hash(m: &MeshKeyInput<'_>) -> u64 {
-    let faces = m.face_starts.len();
-    let mut face_keys: Vec<u64> = Vec::with_capacity(faces);
-    let mut corners: Vec<u64> = Vec::new();
-    for f in 0..faces {
-        corners.clear();
-        for c in face_range(m, f) {
-            let mut h = Fnv::default();
-            position_key(m, m.corner_verts[c].max(0) as usize, &mut h);
-            for (_, uv) in m.uv_layers {
-                h.i64(q(uv.get(c * 2).copied().unwrap_or(0.0), UV_STEP));
-                h.i64(q(uv.get(c * 2 + 1).copied().unwrap_or(0.0), UV_STEP));
-            }
-            if let Some(n) = m.corner_normals {
-                for k in 0..3 {
-                    h.i64(q(n.get(c * 3 + k).copied().unwrap_or(0.0), NORMAL_STEP));
-                }
-            }
-            corners.push(h.finish());
-        }
+    pub fn add_i32(&mut self, name: &str, v: &[i32]) -> &mut Self {
+        self.add(name, v.iter().flat_map(|x| x.to_le_bytes()).collect())
+    }
+
+    /// Bucket key; equal data always gives an equal hash.
+    pub fn hash(&self) -> u64 {
         let mut h = Fnv::default();
-        h.i64(m.face_materials.get(f).copied().unwrap_or(0) as i64);
-        h.u64(m.face_smooth.get(f).copied().unwrap_or(0).min(1) as u64);
-        for c in min_rotation(&corners) {
-            h.u64(c);
+        h.u64(self.parts.len() as u64);
+        for (name, bytes) in &self.parts {
+            h.str(name).u64(bytes.len() as u64).bytes(bytes);
         }
-        face_keys.push(h.finish());
+        h.finish()
     }
-    face_keys.sort_unstable();
 
-    let edge_count = m.edges.len() / 2;
-    let mut edge_keys: Vec<u64> = (0..edge_count)
-        .map(|e| {
-            let mut a = Fnv::default();
-            position_key(m, m.edges[e * 2].max(0) as usize, &mut a);
-            let mut b = Fnv::default();
-            position_key(m, m.edges[e * 2 + 1].max(0) as usize, &mut b);
-            let (lo, hi) = if a.finish() <= b.finish() {
-                (a.finish(), b.finish())
-            } else {
-                (b.finish(), a.finish())
-            };
-            let sharp = m
-                .sharp_edges
-                .and_then(|s| s.get(e))
-                .copied()
-                .unwrap_or(0)
-                .min(1);
-            *Fnv::default().u64(lo).u64(hi).u64(sharp as u64)
-        })
-        .map(|h| h.finish())
-        .collect();
-    edge_keys.sort_unstable();
+    /// The first thing that differs from `other`, or None when the two are
+    /// the same byte for byte.
+    pub fn difference(&self, other: &Self) -> Option<String> {
+        for (a, b) in self.parts.iter().zip(&other.parts) {
+            if a.0 != b.0 {
+                return Some(format!("{} / {}", a.0, b.0));
+            }
+            if a.1 != b.1 {
+                return Some(a.0.clone());
+            }
+        }
+        (self.parts.len() != other.parts.len()).then(|| "part count".to_string())
+    }
+}
 
-    let mut h = Fnv::default();
-    h.u64((m.positions.len() / 3) as u64)
-        .u64(edge_count as u64)
-        .u64(faces as u64)
-        .u64(m.corner_verts.len() as u64);
-    h.u64(m.uv_layers.len() as u64);
-    for (name, _) in m.uv_layers {
-        h.str(name);
+/// The identity of a mesh from its raw buffers (see MeshIdentity).
+pub fn mesh_identity(m: &MeshKeyInput<'_>) -> MeshIdentity {
+    let mut id = MeshIdentity::default();
+    id.add_i32(
+        "counts",
+        &[
+            (m.positions.len() / 3) as i32,
+            (m.edges.len() / 2) as i32,
+            m.corner_verts.len() as i32,
+            m.face_starts.len() as i32,
+        ],
+    );
+    id.add_f32("position", m.positions)
+        .add_i32("edge_verts", m.edges)
+        .add_i32("corner_vert", m.corner_verts)
+        .add_i32("corner_edge", m.corner_edges)
+        .add_i32("face_start", m.face_starts)
+        .add_i32("face_material", m.face_materials)
+        .add("face_smooth", m.face_smooth.to_vec());
+    for (name, uv) in m.uv_layers {
+        id.add_f32(&format!("uv:{name}"), uv);
     }
-    h.u64(m.corner_normals.is_some() as u64);
-    for k in face_keys.iter().chain(&edge_keys) {
-        h.u64(*k);
+    if let Some(n) = m.corner_normals {
+        id.add_f32("corner_normals", n);
     }
-    h.u64(m.extra.len() as u64);
-    for (name, data) in m.extra {
-        h.str(name).u64(data.len() as u64).bytes(data);
+    for (tag, data) in m.attributes {
+        id.add(&format!("attr:{tag}"), data.clone());
     }
-    h.finish()
+    id.add("settings", m.settings.as_bytes().to_vec());
+    id
+}
+
+/// Hash of a mesh's identity: a bucket key, not proof of equality.
+pub fn mesh_hash(m: &MeshKeyInput<'_>) -> u64 {
+    mesh_identity(m).hash()
 }
 
 /// Bytes a texture takes in memory at render time: 1 or 4 channels (RGB is
@@ -248,12 +214,16 @@ mod tests {
     use super::*;
 
     /// A unit cube: 8 vertices, 12 edges, 6 quads, one UV layer.
+    #[derive(Clone)]
     struct Cube {
         positions: Vec<f32>,
         edges: Vec<i32>,
         corner_verts: Vec<i32>,
+        corner_edges: Vec<i32>,
         face_starts: Vec<i32>,
+        face_materials: Vec<i32>,
         uvs: Vec<(String, Vec<f32>)>,
+        attributes: Vec<(String, Vec<u8>)>,
     }
 
     fn cube() -> Cube {
@@ -268,135 +238,210 @@ mod tests {
             [0, 4, 6, 2],
             [1, 3, 7, 5],
         ];
-        let mut edges = Vec::new();
+        let mut edges: Vec<i32> = Vec::new();
+        let mut corner_edges = Vec::new();
         for f in &faces {
             for k in 0..4 {
                 let (a, b) = (f[k].min(f[(k + 1) % 4]), f[k].max(f[(k + 1) % 4]));
-                if !edges.chunks(2).any(|e: &[i32]| e == [a, b]) {
+                let at = edges.chunks(2).position(|e| e == [a, b]);
+                let at = at.unwrap_or_else(|| {
                     edges.extend([a, b]);
-                }
+                    edges.len() / 2 - 1
+                });
+                corner_edges.push(at as i32);
             }
         }
-        let corner_verts: Vec<i32> = faces.iter().flatten().copied().collect();
         let uv: Vec<f32> = (0..24)
             .flat_map(|c| [(c % 4) as f32 * 0.25, (c / 4) as f32 * 0.125])
             .collect();
         Cube {
             positions,
             edges,
-            corner_verts,
+            corner_verts: faces.iter().flatten().copied().collect(),
+            corner_edges,
             face_starts: (0..6).map(|f| f * 4).collect(),
+            face_materials: vec![0; 6],
             uvs: vec![("UVMap".into(), uv)],
+            attributes: Vec::new(),
         }
     }
 
-    fn hash(c: &Cube, smooth: &[u8]) -> u64 {
-        mesh_hash(&MeshKeyInput {
+    fn identity(c: &Cube, smooth: &[u8], settings: &str) -> MeshIdentity {
+        mesh_identity(&MeshKeyInput {
             positions: &c.positions,
             edges: &c.edges,
             corner_verts: &c.corner_verts,
+            corner_edges: &c.corner_edges,
             face_starts: &c.face_starts,
+            face_materials: &c.face_materials,
             face_smooth: smooth,
             uv_layers: &c.uvs,
+            attributes: &c.attributes,
+            settings,
             ..Default::default()
         })
     }
 
-    /// The same cube with its vertices renumbered, its faces and edges
-    /// listed in another order and every face starting at another corner.
-    fn shuffled(c: &Cube) -> Cube {
+    fn hash(c: &Cube) -> u64 {
+        identity(c, &[0; 6], "").hash()
+    }
+
+    #[test]
+    fn identical_meshes_have_the_same_identity() {
+        let (a, b) = (cube(), cube());
+        assert_eq!(identity(&a, &[0; 6], ""), identity(&b, &[0; 6], ""));
+        assert_eq!(hash(&a), hash(&b));
+        assert_eq!(
+            identity(&a, &[0; 6], "").difference(&identity(&b, &[0; 6], "")),
+            None
+        );
+    }
+
+    /// The same cube with its vertices renumbered, as other software would
+    /// write it: the shape is the same, the element order is not.
+    fn renumbered(c: &Cube) -> Cube {
         let perm = [5, 2, 7, 0, 3, 6, 1, 4];
         let mut positions = vec![0.0; 24];
         for (old, new) in perm.iter().enumerate() {
             positions[*new as usize * 3..*new as usize * 3 + 3]
                 .copy_from_slice(&c.positions[old * 3..old * 3 + 3]);
         }
-        let order = [3, 0, 5, 1, 4, 2];
-        let mut corner_verts = Vec::new();
-        let mut uv = Vec::new();
-        for (i, f) in order.iter().enumerate() {
-            for k in 0..4 {
-                let src = f * 4 + (k + i) % 4;
-                corner_verts.push(perm[c.corner_verts[src] as usize]);
-                uv.extend_from_slice(&c.uvs[0].1[src * 2..src * 2 + 2]);
-            }
-        }
-        let mut edges: Vec<i32> = c
-            .edges
-            .chunks(2)
-            .rev()
-            .flat_map(|e| [perm[e[1] as usize], perm[e[0] as usize]])
-            .collect();
-        edges.rotate_left(4);
         Cube {
             positions,
-            edges,
-            corner_verts,
-            face_starts: (0..6).map(|f| f * 4).collect(),
-            uvs: vec![("UVMap".into(), uv)],
+            edges: c.edges.iter().map(|v| perm[*v as usize]).collect(),
+            corner_verts: c.corner_verts.iter().map(|v| perm[*v as usize]).collect(),
+            ..c.clone()
         }
     }
 
     #[test]
-    fn mesh_hash_ignores_vertex_face_and_corner_order() {
+    fn element_order_is_part_of_the_identity() {
         let a = cube();
-        let b = shuffled(&a);
-        assert_ne!(a.corner_verts, b.corner_verts);
-        assert_eq!(hash(&a, &[]), hash(&b, &[]));
-        // Twice the same input, twice the same answer.
-        assert_eq!(hash(&a, &[]), hash(&cube(), &[]));
+        let b = renumbered(&a);
+        assert_ne!(hash(&a), hash(&b), "a renumbered mesh is not the same mesh");
+        assert_eq!(
+            identity(&a, &[0; 6], "").difference(&identity(&b, &[0; 6], "")),
+            Some("position".into())
+        );
+        // Faces listed in another order, same corners: not the same either.
+        let mut faces = cube();
+        faces.corner_verts.rotate_left(4);
+        faces.corner_edges.rotate_left(4);
+        assert_ne!(hash(&a), hash(&faces));
+        // A face that starts at another corner.
+        let mut start = cube();
+        start.corner_verts[..4].rotate_left(1);
+        assert_ne!(hash(&a), hash(&start));
     }
 
     #[test]
-    fn mesh_hash_sees_geometry_uv_shading_and_winding() {
-        let a = cube();
-        let base = hash(&a, &[]);
-        // The hash is of the mesh's own space: moving the whole object is
-        // not a mesh change, but moving its vertices is.
-        let mut moved = cube();
-        moved
-            .positions
-            .iter_mut()
-            .step_by(3)
-            .for_each(|x| *x += 2.0);
-        assert_ne!(hash(&moved, &[]), base);
+    fn loose_vertices_count() {
+        // Vertex-only meshes (point clouds, instancing parents): the
+        // positions are all there is.
+        let at = |p: &[f32]| {
+            mesh_identity(&MeshKeyInput {
+                positions: p,
+                ..Default::default()
+            })
+        };
+        let a = at(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 0.0]);
+        let b = at(&[5.0, 5.0, 5.0, 9.0, 9.0, 9.0, -3.0, 0.0, 1.0]);
+        assert_ne!(a.hash(), b.hash());
+        assert_eq!(a.difference(&b), Some("position".into()));
+        // One loose vertex of a mesh moved.
+        let mut c = cube();
+        c.positions.extend([3.0, 3.0, 3.0]);
+        let mut d = c.clone();
+        d.positions[24] = 4.0;
+        assert_ne!(hash(&c), hash(&d));
+    }
+
+    #[test]
+    fn face_attributes_stay_with_their_faces() {
+        // Two triangles, A at z=0 and B at z=1, and one int per face.
+        let pos = [
+            0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0,
+            1.0,
+        ];
+        let tag = vec![(
+            "tag:FACE:INT".to_string(),
+            [0i32, 1]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )];
+        let id = |corners: &[i32]| {
+            mesh_identity(&MeshKeyInput {
+                positions: &pos,
+                corner_verts: corners,
+                face_starts: &[0, 3],
+                attributes: &tag,
+                ..Default::default()
+            })
+        };
+        // Faces swapped, attribute array unchanged: face A now carries 1.
+        let (ab, ba) = (id(&[0, 1, 2, 3, 4, 5]), id(&[3, 4, 5, 0, 1, 2]));
+        assert_ne!(ab.hash(), ba.hash());
+        assert!(ab.difference(&ba).is_some());
+    }
+
+    #[test]
+    fn nothing_is_rounded_or_mapped() {
+        let base = hash(&cube());
         let mut nudged = cube();
         nudged.positions[0] += 1e-6;
-        assert_eq!(hash(&nudged, &[]), base, "below 0.01 mm is the same");
-        nudged.positions[0] += 1e-3;
-        assert_ne!(hash(&nudged, &[]), base);
+        assert_ne!(hash(&nudged), base, "no tolerance");
+        let mut neg_zero = cube();
+        neg_zero.positions[0] = -0.0;
+        assert_ne!(hash(&neg_zero), base, "-0.0 is not 0.0");
+        let mut nan = cube();
+        nan.positions[0] = f32::NAN;
+        assert_ne!(hash(&nan), base, "NaN is not 0");
         let mut uv = cube();
-        uv.uvs[0].1[5] += 0.5;
-        assert_ne!(hash(&uv, &[]), base);
+        uv.uvs[0].1[5] += 1e-7;
+        assert_ne!(hash(&uv), base);
         let mut renamed = cube();
         renamed.uvs[0].0 = "Other".into();
-        assert_ne!(hash(&renamed, &[]), base);
-        assert_ne!(hash(&a, &[1; 6]), base, "smooth shading counts");
-        let mut plain = cube();
-        plain.uvs.clear();
-        let mut flipped = cube();
-        flipped.uvs.clear();
-        flipped.corner_verts[..4].reverse();
-        assert_ne!(hash(&flipped, &[]), hash(&plain, &[]), "winding counts");
-        let mats = [0, 0, 1, 0, 0, 0];
-        let with_mats = mesh_hash(&MeshKeyInput {
-            positions: &a.positions,
-            edges: &a.edges,
-            corner_verts: &a.corner_verts,
-            face_starts: &a.face_starts,
-            face_materials: &mats,
-            uv_layers: &a.uvs,
-            ..Default::default()
-        });
-        assert_ne!(with_mats, base, "material indices count");
+        assert_ne!(hash(&renamed), base, "UV map names count");
     }
 
     #[test]
-    fn min_rotation_is_canonical() {
-        assert_eq!(min_rotation(&[3, 1, 2]), vec![1, 2, 3]);
-        assert_eq!(min_rotation(&[2, 3, 1]), vec![1, 2, 3]);
-        assert_eq!(min_rotation(&[1, 2, 1, 1]), vec![1, 1, 1, 2]);
-        assert!(min_rotation(&[]).is_empty());
+    fn shading_materials_attributes_and_settings_count() {
+        let a = cube();
+        let base = identity(&a, &[0; 6], "");
+        assert_ne!(
+            identity(&a, &[1; 6], "").hash(),
+            base.hash(),
+            "smooth shading"
+        );
+        let mut mats = cube();
+        mats.face_materials[2] = 1;
+        assert_ne!(hash(&mats), base.hash(), "material indices");
+        let mut flipped = cube();
+        flipped.corner_verts[..4].reverse();
+        assert_ne!(hash(&flipped), base.hash(), "winding");
+        let mut crease = cube();
+        crease
+            .attributes
+            .push(("crease_edge:EDGE:FLOAT".into(), vec![0, 0, 128, 63]));
+        assert_ne!(hash(&crease), base.hash(), "creases and bevel weights");
+        assert_ne!(
+            identity(&a, &[0; 6], "mesh[\"lod\"]=2").hash(),
+            base.hash(),
+            "custom properties and settings"
+        );
+        // Attribute bytes cannot slide into a neighbour's.
+        let mut x = cube();
+        x.attributes = vec![
+            ("a:POINT:INT".into(), vec![1, 2]),
+            ("b:POINT:INT".into(), vec![3]),
+        ];
+        let mut y = cube();
+        y.attributes = vec![
+            ("a:POINT:INT".into(), vec![1]),
+            ("b:POINT:INT".into(), vec![2, 3]),
+        ];
+        assert_ne!(hash(&x), hash(&y));
     }
 
     #[test]

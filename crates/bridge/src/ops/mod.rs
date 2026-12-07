@@ -7,6 +7,7 @@ pub mod dedupe;
 pub mod docs;
 pub mod exec;
 pub mod heavy;
+pub mod identity;
 pub mod inspect;
 pub mod inventory;
 pub mod io;

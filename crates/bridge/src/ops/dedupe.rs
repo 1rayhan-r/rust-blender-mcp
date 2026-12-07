@@ -1,17 +1,22 @@
 //! file action=dedupe: identical datablocks merged into one shared
-//! datablock. Images first (same file or packed data, same colour space),
-//! then numbered copies of materials whose settings and node trees match
-//! (image references compared after the image merge), then meshes with the
-//! same fingerprint and material slots (after the material merge). The plan
-//! is the same for dry_run and for real; measure check profile=heavy reuses it.
+//! datablock. Images first (same file or same packed bytes, same colour
+//! space), then numbered copies of materials whose settings and node trees
+//! match, then meshes identical element for element (after the material
+//! merge). Only what is proven identical is merged: meshes are compared byte
+//! for byte before anything is removed, materials by their whole node tree,
+//! and everything that cannot be compared safely is left alone and reported.
+//! The plan is the same for dry_run and for real; measure check profile=heavy
+//! reuses it.
 
 use crate::error::{OpResult, invalid};
-use crate::ops::inventory::{image_mem, mesh_print, mesh_unmergeable, mesh_users, slot_names};
-use crate::ops::io::abspath;
-use crate::ops::nodes::{is_id_pointer, socket_value_attr};
+use crate::ops::identity::{
+    ImageKey, image_key, local, material_signature, material_skip, mesh_print, mesh_skip,
+    packed_data, vertex_parents,
+};
+use crate::ops::inventory::{check_cancel, image_mem, mesh_users, slot_names};
 use crate::ops::util::object_mode;
-use crate::px::{Obj, Px, bpy, py_to_json};
-use bmcp_geom::{Fnv, human_bytes, megabytes};
+use crate::px::{Obj, Px, bpy};
+use bmcp_geom::{human_bytes, megabytes};
 use bmcp_proto::{FileArgs, Reply};
 use pyo3::prelude::*;
 use serde_json::{Value, json};
@@ -48,9 +53,9 @@ pub struct Plan {
     pub images: Vec<Group>,
     pub materials: Vec<Group>,
     pub meshes: Vec<Group>,
-    /// Datablocks left alone, with the reason ("3 meshes: has shape keys").
+    /// Datablocks left alone, with the reason ("meshes: has shape keys").
     pub skipped: BTreeMap<String, usize>,
-    /// Fingerprint of every mesh that was compared, by name.
+    /// Hash of every mesh that was compared, by name.
     pub mesh_hashes: HashMap<String, u64>,
 }
 
@@ -61,6 +66,10 @@ impl Plan {
             .chain(&self.meshes)
             .map(|g| g.bytes)
             .sum()
+    }
+
+    fn skip(&mut self, kind: &str, why: &str) {
+        *self.skipped.entry(format!("{kind}: {why}")).or_default() += 1;
     }
 }
 
@@ -88,7 +97,7 @@ fn keeper(members: &[(String, i64)], prefer: Option<&str>) -> usize {
 fn groups_by_key(
     members: Vec<(String, i64, String)>,
     prefer: impl Fn(&[(String, i64)]) -> Option<String>,
-) -> Vec<(Vec<(String, i64)>, usize)> {
+) -> Vec<Vec<(String, i64)>> {
     let mut by_key: BTreeMap<String, Vec<(String, i64)>> = BTreeMap::new();
     for (name, users, key) in members {
         by_key.entry(key).or_default().push((name, users));
@@ -101,245 +110,59 @@ fn groups_by_key(
         list.sort();
         let p = prefer(&list);
         let k = keeper(&list, p.as_deref());
-        out.push((list, k));
+        list.swap(0, k);
+        out.push(list);
     }
     out
 }
 
-fn to_group(list: &[(String, i64)], k: usize) -> Group {
+/// A group whose first member is the one kept.
+fn to_group(list: &[(String, i64)]) -> Group {
     Group {
-        keep: list[k].0.clone(),
-        merge: list
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != k)
-            .map(|(_, m)| m.0.clone())
-            .collect(),
+        keep: list[0].0.clone(),
+        merge: list[1..].iter().map(|m| m.0.clone()).collect(),
         users: list.iter().map(|m| m.1).sum(),
         bytes: 0,
         tris: 0,
     }
 }
 
-fn local(id: &Obj<'_>) -> PyResult<bool> {
-    Ok(id.opt("library")?.is_none() && id.opt("override_library")?.is_none())
-}
-
-/// What makes two image datablocks the same picture: the file (or the
-/// packed bytes), how it is read, and its colour space.
-fn image_key(py: Python<'_>, img: &Obj<'_>) -> PyResult<Option<String>> {
-    if !local(img)?
-        || matches!(
-            img.string("type")?.as_str(),
-            "RENDER_RESULT" | "COMPOSITING"
-        )
-    {
-        return Ok(None);
-    }
-    let source = img.string("source")?;
-    if source != "FILE" && source != "TILED" {
-        return Ok(None);
-    }
-    let what = match img.opt("packed_file")? {
-        Some(packed) => {
-            let bytes: Vec<u8> = packed.g("data")?.extract()?;
-            format!(
-                "packed:{}:{:016x}",
-                bytes.len(),
-                Fnv::default().bytes(&bytes).finish()
-            )
-        }
-        None => {
-            let raw = img.string("filepath")?;
-            if raw.is_empty() {
-                return Ok(None);
-            }
-            let lib = img.g("library").ok();
-            let abs = abspath(py, &raw, lib.as_ref())?;
-            let os_path = py.import("os")?.getattr("path")?;
-            let norm = os_path.call_method1("normpath", (abs,))?;
-            let norm: String = os_path.call_method1("normcase", (norm,))?.extract()?;
-            format!("file:{norm}")
-        }
-    };
-    Ok(Some(format!(
-        "{source}|{what}|{}|{}|{}|{}",
-        img.path("colorspace_settings.name")?.extract::<String>()?,
-        img.string("alpha_mode")?,
-        img.b("use_half_precision")?,
-        img.b("use_view_as_render")?,
-    )))
-}
-
 fn plan_images(py: Python<'_>, plan: &mut Plan) -> PyResult<HashMap<String, String>> {
+    let images = bpy(py)?.path("data.images")?;
     let mut members = Vec::new();
-    for img in bpy(py)?.path("data.images")?.each()? {
+    for img in images.each()? {
         if img.i("users")? == 0 {
             continue;
         }
-        if let Some(key) = image_key(py, &img)? {
-            members.push((img.string("name")?, img.i("users")?, key));
+        match image_key(py, &img)? {
+            ImageKey::Key(key) => members.push((img.string("name")?, img.i("users")?, key)),
+            ImageKey::Skip(why) => plan.skip("images", why),
+            ImageKey::Ignore => {}
         }
     }
-    let images = bpy(py)?.path("data.images")?;
     let mut rename = HashMap::new();
-    for (list, k) in groups_by_key(members, |_| None) {
-        let mut g = to_group(&list, k);
+    for list in groups_by_key(members, |_| None) {
+        // Packed pictures are compared byte for byte; files by their path.
+        let keep_bytes = packed_data(&images.get_item(&list[0].0)?)?;
+        let mut confirmed = vec![list[0].clone()];
+        for m in &list[1..] {
+            if packed_data(&images.get_item(&m.0)?)? == keep_bytes {
+                confirmed.push(m.clone());
+            } else {
+                plan.skip("images", "matched by fingerprint but their data differs");
+            }
+        }
+        if confirmed.len() < 2 {
+            continue;
+        }
+        let mut g = to_group(&confirmed);
         for name in &g.merge {
-            let img = images.get_item(name)?;
-            g.bytes += image_mem(&img)?.bytes;
+            g.bytes += image_mem(&images.get_item(name)?)?.bytes;
             rename.insert(name.clone(), g.keep.clone());
         }
         plan.images.push(g);
     }
     Ok(rename)
-}
-
-/// Properties that say nothing about how a datablock or node renders.
-const SKIP: &[&str] = &[
-    "rna_type",
-    "name",
-    "name_full",
-    "id_type",
-    "session_uid",
-    "is_evaluated",
-    "original",
-    "users",
-    "use_fake_user",
-    "use_extra_user",
-    "is_embedded_data",
-    "is_linked_packed",
-    "is_missing",
-    "is_runtime_data",
-    "is_editable",
-    "tag",
-    "is_library_indirect",
-    "library",
-    "library_weak_reference",
-    "asset_data",
-    "override_library",
-    "preview",
-    "animation_data",
-    "paint_active_slot",
-    "paint_clone_slot",
-    "texture_paint_images",
-    "texture_paint_slots",
-    "preview_render_type",
-    "use_preview_world",
-    "location",
-    "location_absolute",
-    "width",
-    "height",
-    "dimensions",
-    "select",
-    "show_options",
-    "show_preview",
-    "show_texture",
-    "color",
-    "color_tag",
-    "use_custom_color",
-    "parent",
-    "label",
-    "warning_propagation",
-];
-
-/// The render-relevant properties of a struct as "path=value" lines:
-/// writable values, datablocks by (merged) name, nested structs to `depth`.
-fn rna_lines(
-    s: &Obj<'_>,
-    prefix: &str,
-    depth: u8,
-    skip: &[&str],
-    rename: &HashMap<String, String>,
-    out: &mut Vec<String>,
-) -> PyResult<()> {
-    for prop in s.path("bl_rna.properties")?.each()? {
-        let id = prop.string("identifier")?;
-        if SKIP.contains(&id.as_str()) || skip.contains(&id.as_str()) {
-            continue;
-        }
-        let kind = prop.string("type")?;
-        if kind == "COLLECTION" {
-            continue;
-        }
-        let Ok(v) = s.getattr(id.as_str()) else {
-            continue;
-        };
-        if kind == "POINTER" {
-            if is_id_pointer(&prop) {
-                let name = if v.is_none() {
-                    "-".to_string()
-                } else {
-                    let n = v.string("name_full")?;
-                    rename.get(&n).cloned().unwrap_or(n)
-                };
-                out.push(format!("{prefix}{id}=@{name}"));
-            } else if depth > 0 && !v.is_none() {
-                rna_lines(&v, &format!("{prefix}{id}."), depth - 1, &[], rename, out)?;
-            }
-            continue;
-        }
-        if prop.b("is_readonly")? {
-            continue;
-        }
-        out.push(format!("{prefix}{id}={}", py_to_json(&v)));
-    }
-    Ok(())
-}
-
-/// Everything about a material that decides how it renders, as one string:
-/// its settings (renderer settings included) and its node tree.
-fn material_signature(mat: &Obj<'_>, rename: &HashMap<String, String>) -> PyResult<String> {
-    let mut out = Vec::new();
-    rna_lines(mat, "", 2, &["node_tree"], rename, &mut out)?;
-    if let Some(tree) = mat.opt("node_tree")? {
-        let mut nodes: Vec<(String, Obj<'_>)> = tree
-            .g("nodes")?
-            .each()?
-            .into_iter()
-            .map(|n| Ok((n.string("name")?, n)))
-            .collect::<PyResult<_>>()?;
-        nodes.sort_by(|a, b| a.0.cmp(&b.0));
-        for (name, node) in &nodes {
-            let prefix = format!("node[{name}].");
-            out.push(format!("{prefix}type={}", node.string("bl_idname")?));
-            rna_lines(node, &prefix, 1, &[], rename, &mut out)?;
-            let inputs = node.g("inputs")?.each()?;
-            let sockets = if inputs.is_empty() {
-                node.g("outputs")?.each()?
-            } else {
-                inputs
-            };
-            // Every unlinked socket, available or not: availability is
-            // refreshed lazily, so a fresh copy may differ from its original.
-            for sock in sockets {
-                if sock.b("is_linked").unwrap_or(false) {
-                    continue;
-                }
-                if let Some(attr) = socket_value_attr(&sock) {
-                    out.push(format!(
-                        "{prefix}socket[{}]={}",
-                        sock.string("identifier")?,
-                        py_to_json(&sock.getattr(attr)?)
-                    ));
-                }
-            }
-        }
-        let mut links = Vec::new();
-        for link in tree.g("links")?.each()? {
-            links.push(format!(
-                "link {}:{} > {}:{} muted={}",
-                link.path("from_node.name")?.extract::<String>()?,
-                link.path("from_socket.identifier")?.extract::<String>()?,
-                link.path("to_node.name")?.extract::<String>()?,
-                link.path("to_socket.identifier")?.extract::<String>()?,
-                link.b("is_muted")?,
-            ));
-        }
-        links.sort();
-        out.extend(links);
-    }
-    Ok(out.join("\n"))
 }
 
 /// "Wood.001" -> "Wood"; names without a numeric suffix stay as they are.
@@ -373,16 +196,21 @@ fn plan_materials(
         }
         let mut members = Vec::new();
         for m in &list {
+            if let Some(why) = material_skip(m)? {
+                plan.skip("materials", why);
+                continue;
+            }
             members.push((
                 m.string("name")?,
                 m.i("users")?,
                 material_signature(m, images)?,
             ));
         }
-        for (group, k) in groups_by_key(members, |l| {
+        // The keys are the whole signatures: equal keys are equal materials.
+        for group in groups_by_key(members, |l| {
             l.iter().any(|m| m.0 == base).then(|| base.clone())
         }) {
-            let g = to_group(&group, k);
+            let g = to_group(&group);
             for name in &g.merge {
                 rename.insert(name.clone(), g.keep.clone());
             }
@@ -397,31 +225,69 @@ fn plan_meshes(
     materials: &HashMap<String, String>,
     plan: &mut Plan,
 ) -> PyResult<()> {
+    let data = bpy(py)?.g("data")?;
+    let meshes = data.g("meshes")?;
     let users = mesh_users(py)?;
+    let parents = vertex_parents(&data.g("objects")?.each()?)?;
     let mut members = Vec::new();
     let mut sizes: HashMap<String, (u64, u64)> = HashMap::new();
-    for mesh in bpy(py)?.path("data.meshes")?.each()? {
+    for (step, mesh) in meshes.each()?.into_iter().enumerate() {
+        check_cancel(step, 64)?;
         if mesh.i("users")? == 0 {
             continue;
         }
         let name = mesh.string("name_full")?;
         let objs = users.get(&name).map(|v| v.as_slice()).unwrap_or(&[]);
-        if let Some(reason) = mesh_unmergeable(&mesh, objs)? {
-            *plan.skipped.entry(format!("meshes: {reason}")).or_default() += 1;
+        if let Some(why) = mesh_skip(&mesh, objs, &parents)? {
+            plan.skip("meshes", &why);
             continue;
         }
-        let print = mesh_print(&mesh)?;
-        plan.mesh_hashes.insert(name.clone(), print.hash);
+        let print = match mesh_print(&mesh)? {
+            Ok(p) => p,
+            Err(why) => {
+                plan.skip("meshes", &why);
+                continue;
+            }
+        };
+        plan.mesh_hashes.insert(name.clone(), print.hash());
         let slots = slot_names(&mesh, materials)?;
         sizes.insert(name.clone(), (print.bytes, print.tris));
         members.push((
             name,
             mesh.i("users")?,
-            format!("{:016x}|{}", print.hash, slots.join("\u{1f}")),
+            format!("{:016x}|{}", print.hash(), slots.join("\u{1f}")),
         ));
     }
-    for (list, k) in groups_by_key(members, |_| None) {
-        let mut g = to_group(&list, k);
+    for list in groups_by_key(members, |_| None) {
+        // The hash only brought candidates together: read both meshes again
+        // and compare them byte for byte before anything is merged.
+        let Ok(keep) = meshes.get_item(&list[0].0) else {
+            continue;
+        };
+        let Ok(keep_print) = mesh_print(&keep)? else {
+            continue;
+        };
+        let keep_slots = slot_names(&keep, materials)?;
+        let mut confirmed = vec![list[0].clone()];
+        for m in &list[1..] {
+            let other = meshes.get_item(&m.0)?;
+            let same = match mesh_print(&other)? {
+                Ok(p) => {
+                    p.identity.difference(&keep_print.identity).is_none()
+                        && slot_names(&other, materials)? == keep_slots
+                }
+                Err(_) => false,
+            };
+            if same {
+                confirmed.push(m.clone());
+            } else {
+                plan.skip("meshes", "matched by fingerprint but their data differs");
+            }
+        }
+        if confirmed.len() < 2 {
+            continue;
+        }
+        let mut g = to_group(&confirmed);
         g.bytes = g.merge.iter().map(|n| sizes[n].0).sum();
         g.tris = sizes[&g.keep].1;
         plan.meshes.push(g);
@@ -449,7 +315,7 @@ pub fn plan(py: Python<'_>, kinds: &[&str]) -> PyResult<Plan> {
 }
 
 /// Points every user of the merged datablocks at the kept one, then removes
-/// the merged ones.
+/// the merged ones. The kept one gets a fake user if any of them had one.
 fn merge(py: Python<'_>, collection: &str, groups: &[Group]) -> PyResult<usize> {
     let coll = bpy(py)?.path("data")?.g(collection)?;
     let mut doomed = Vec::new();
@@ -457,6 +323,9 @@ fn merge(py: Python<'_>, collection: &str, groups: &[Group]) -> PyResult<usize> 
         let keep = coll.get_item(&g.keep)?;
         for name in &g.merge {
             let old = coll.get_item(name)?;
+            if old.b("use_fake_user")? {
+                keep.setattr("use_fake_user", true)?;
+            }
             old.call_method1("user_remap", (&keep,))?;
             old.setattr("use_fake_user", false)?;
             doomed.push(old);
@@ -517,6 +386,7 @@ pub fn run(py: Python<'_>, a: &FileArgs) -> OpResult {
     if kinds.is_empty() {
         kinds = KINDS.to_vec();
     }
+    let mode: String = bpy(py)?.path("context.mode")?.extract()?;
     if !a.dry_run {
         // Edit-mode changes must be in the meshes before they are compared.
         object_mode(py)?;
@@ -559,6 +429,9 @@ pub fn run(py: Python<'_>, a: &FileArgs) -> OpResult {
             .collect();
         out.push_str(&format!("left alone: {}\n", parts.join("; ")));
     }
+    if a.dry_run && mode != "OBJECT" {
+        out.push_str("Mesh edits not yet written to the meshes are not compared; a real run leaves edit mode first.\n");
+    }
     if merged == (0, 0, 0) {
         out.push_str("Nothing to merge: no identical datablocks found.\n");
     } else if a.dry_run {
@@ -584,7 +457,7 @@ pub fn run(py: Python<'_>, a: &FileArgs) -> OpResult {
 
 #[cfg(test)]
 mod tests {
-    use super::{base_name, keeper};
+    use super::{base_name, groups_by_key, keeper, to_group};
 
     #[test]
     fn numbered_copies_share_a_base_name() {
@@ -608,5 +481,31 @@ mod tests {
         assert_eq!(keeper(&tie, None), 2);
         let same_len = m(&[("B.001", 1), ("A.001", 1)]);
         assert_eq!(keeper(&same_len, None), 1);
+    }
+
+    #[test]
+    fn groups_keep_the_kept_member_first_and_drop_singles() {
+        let m = |n: &str, u: i64, k: &str| (n.to_string(), u, k.to_string());
+        let groups = groups_by_key(
+            vec![
+                m("A.001", 1, "x"),
+                m("A", 3, "x"),
+                m("B", 1, "y"),
+                m("A.002", 2, "x"),
+            ],
+            |_| None,
+        );
+        assert_eq!(groups.len(), 1, "B has no twin");
+        let g = to_group(&groups[0]);
+        assert_eq!(g.keep, "A");
+        let mut merged = g.merge.clone();
+        merged.sort();
+        assert_eq!(merged, ["A.001", "A.002"]);
+        assert_eq!(g.users, 6);
+        // The preferred name wins over the user count.
+        let groups = groups_by_key(vec![m("Chair", 1, "k"), m("Chair.001", 5, "k")], |_| {
+            Some("Chair".into())
+        });
+        assert_eq!(to_group(&groups[0]).keep, "Chair");
     }
 }

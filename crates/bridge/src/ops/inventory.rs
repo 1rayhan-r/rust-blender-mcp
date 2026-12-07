@@ -3,8 +3,8 @@
 //! texture memory. Used by scene, measure check profile=heavy and file dedupe.
 
 use crate::ops::scene::mesh_counts;
-use crate::px::{Obj, Px, bpy, foreach_get_bool, foreach_get_f32, foreach_get_i32, py_to_json};
-use bmcp_geom::{Fnv, MeshKeyInput, mesh_bytes, mesh_hash, texture_bytes};
+use crate::px::{Obj, Px, bpy, py_to_json};
+use bmcp_geom::texture_bytes;
 use pyo3::prelude::*;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -16,6 +16,15 @@ pub fn depsgraph(py: Python<'_>) -> PyResult<Obj<'_>> {
     bpy(py)?
         .path("context")?
         .call_method0("evaluated_depsgraph_get")
+}
+
+/// Stops a long walk when the client cancelled the call: checked every `n`
+/// steps (a Python call per step is slow enough for that to be cheap).
+pub fn check_cancel(step: usize, n: usize) -> PyResult<()> {
+    if step.is_multiple_of(n) && crate::runtime::cancelled() {
+        return Err(pyo3::exceptions::PyKeyboardInterrupt::new_err("cancelled"));
+    }
+    Ok(())
 }
 
 /// One entry of the evaluated depsgraph, classified.
@@ -43,7 +52,8 @@ pub fn each_occurrence<'py>(
     mut f: impl FnMut(&Obj<'py>, &Occurrence) -> PyResult<()>,
 ) -> PyResult<()> {
     let dg = depsgraph(py)?;
-    for inst in dg.g("object_instances")?.try_iter()? {
+    for (step, inst) in dg.g("object_instances")?.try_iter()?.enumerate() {
+        check_cancel(step, 512)?;
         let inst = inst?;
         let ob = inst.g("object")?;
         let kind = ob.string("type")?;
@@ -229,174 +239,6 @@ pub fn render_extra_levels(o: &Obj<'_>) -> PyResult<i64> {
         extra += render - viewport;
     }
     Ok(extra)
-}
-
-/// A mesh's fingerprint and size.
-pub struct MeshPrint {
-    pub hash: u64,
-    pub bytes: u64,
-    pub tris: u64,
-}
-
-/// Standard attributes the fingerprint reads in its own way.
-const KNOWN_ATTRIBUTES: &[&str] = &[
-    "position",
-    "sharp_face",
-    "material_index",
-    "sharp_edge",
-    // Custom normals are read as corner normals, order-independently.
-    "custom_normal",
-];
-
-/// Raw bytes of one generic attribute, or None for a type that cannot be
-/// read in bulk.
-fn attribute_bytes(attr: &Obj<'_>) -> PyResult<Option<Vec<u8>>> {
-    let data = attr.g("data")?;
-    let n = data.len()?;
-    let floats = |key: &str, width: usize| -> PyResult<Option<Vec<u8>>> {
-        let v = foreach_get_f32(&data, key, n * width)?;
-        Ok(Some(v.iter().flat_map(|x| x.to_le_bytes()).collect()))
-    };
-    let ints = |width: usize| -> PyResult<Option<Vec<u8>>> {
-        let v = foreach_get_i32(&data, "value", n * width)?;
-        Ok(Some(v.iter().flat_map(|x| x.to_le_bytes()).collect()))
-    };
-    match attr.string("data_type")?.as_str() {
-        "FLOAT" => floats("value", 1),
-        "FLOAT2" => floats("vector", 2),
-        "FLOAT_VECTOR" => floats("vector", 3),
-        "FLOAT_COLOR" | "BYTE_COLOR" => floats("color", 4),
-        "QUATERNION" => floats("value", 4),
-        "FLOAT4X4" => floats("value", 16),
-        "INT" | "INT8" => ints(1),
-        "INT32_2D" | "INT16_2D" => ints(2),
-        "BOOLEAN" => Ok(Some(foreach_get_bool(&data, "value", n)?)),
-        _ => Ok(None),
-    }
-}
-
-/// Fingerprint of a mesh (see bmcp_geom::mesh_hash): its geometry, UV
-/// layers, custom normals, smoothing, material indices and other
-/// attributes, independent of vertex order. Material slots are not part of
-/// it.
-pub fn mesh_print(mesh: &Obj<'_>) -> PyResult<MeshPrint> {
-    let verts = mesh.g("vertices")?;
-    let edges = mesh.g("edges")?;
-    let loops = mesh.g("loops")?;
-    let polys = mesh.g("polygons")?;
-    let (nv, ne, nl, np) = (verts.len()?, edges.len()?, loops.len()?, polys.len()?);
-    let positions = foreach_get_f32(&verts, "co", nv * 3)?;
-    let edge_verts = foreach_get_i32(&edges, "vertices", ne * 2)?;
-    let corner_verts = foreach_get_i32(&loops, "vertex_index", nl)?;
-    let face_starts = foreach_get_i32(&polys, "loop_start", np)?;
-    let face_materials = foreach_get_i32(&polys, "material_index", np)?;
-    let face_smooth = foreach_get_bool(&polys, "use_smooth", np)?;
-    let attributes = mesh.g("attributes")?;
-    let sharp_edges = match attributes.call_method1("get", ("sharp_edge",))? {
-        a if a.is_none() => None,
-        a => Some(foreach_get_bool(&a.g("data")?, "value", ne)?),
-    };
-    let mut uv_layers = Vec::new();
-    let mut uv_names = HashSet::new();
-    for layer in mesh.g("uv_layers")?.each()? {
-        let name = layer.string("name")?;
-        uv_names.insert(name.clone());
-        uv_layers.push((name, foreach_get_f32(&layer.g("uv")?, "vector", nl * 2)?));
-    }
-    let corner_normals = if mesh.b("has_custom_normals")? {
-        Some(foreach_get_f32(
-            &mesh.g("corner_normals")?,
-            "vector",
-            nl * 3,
-        )?)
-    } else {
-        None
-    };
-    let mut extra = Vec::new();
-    let mut names: Vec<(String, Obj<'_>)> = Vec::new();
-    for attr in attributes.each()? {
-        let name = attr.string("name")?;
-        if name.starts_with('.')
-            || KNOWN_ATTRIBUTES.contains(&name.as_str())
-            || uv_names.contains(&name)
-        {
-            continue;
-        }
-        names.push((name, attr));
-    }
-    names.sort_by(|a, b| a.0.cmp(&b.0));
-    for (name, attr) in names {
-        let tag = format!(
-            "{name}:{}:{}",
-            attr.string("domain")?,
-            attr.string("data_type")?
-        );
-        match attribute_bytes(&attr)? {
-            Some(bytes) => extra.push((tag, bytes)),
-            // Unreadable: make the mesh unlike any other.
-            None => extra.push((
-                tag,
-                mesh.call_method0("as_pointer")?
-                    .extract::<usize>()?
-                    .to_le_bytes()
-                    .to_vec(),
-            )),
-        }
-    }
-    if !mesh.b("use_auto_texspace")? {
-        let mut h = Fnv::default();
-        for key in ["texspace_location", "texspace_size"] {
-            for v in mesh.g(key)?.extract::<Vec<f64>>()? {
-                h.u64(v.to_bits());
-            }
-        }
-        extra.push(("texspace".into(), h.finish().to_le_bytes().to_vec()));
-    }
-    let hash = mesh_hash(&MeshKeyInput {
-        positions: &positions,
-        edges: &edge_verts,
-        sharp_edges: sharp_edges.as_deref(),
-        corner_verts: &corner_verts,
-        face_starts: &face_starts,
-        face_materials: &face_materials,
-        face_smooth: &face_smooth,
-        uv_layers: &uv_layers,
-        corner_normals: corner_normals.as_deref(),
-        extra: &extra,
-    });
-    Ok(MeshPrint {
-        hash,
-        bytes: mesh_bytes(
-            nv as u64,
-            ne as u64,
-            nl as u64,
-            np as u64,
-            uv_layers.len() as u64,
-        ),
-        tris: nl.saturating_sub(2 * np) as u64,
-    })
-}
-
-/// Why a mesh cannot be merged with an identical one, if it cannot.
-pub fn mesh_unmergeable(mesh: &Obj<'_>, users: &[Obj<'_>]) -> PyResult<Option<&'static str>> {
-    if mesh.opt("library")?.is_some() {
-        return Ok(Some("linked from a library"));
-    }
-    if mesh.opt("override_library")?.is_some() {
-        return Ok(Some("a library override"));
-    }
-    if mesh.opt("shape_keys")?.is_some() {
-        return Ok(Some("has shape keys"));
-    }
-    if mesh.opt("animation_data")?.is_some() {
-        return Ok(Some("is animated"));
-    }
-    for o in users {
-        if o.g("vertex_groups")?.len()? > 0 {
-            return Ok(Some("its objects have vertex groups"));
-        }
-    }
-    Ok(None)
 }
 
 /// Objects using each mesh, by mesh name.

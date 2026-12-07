@@ -30,6 +30,9 @@ const GEOMETRY: &[&str] = &[
 /// Columns that also come back as structured data.
 pub const RICH: &[&str] = &["matrix", "props", "light", "cam", "tris", "inst"];
 
+/// Most instance rows one call returns; page on with offset.
+const MAX_ROWS: usize = 1000;
+
 fn list(v: &[f64]) -> String {
     format!(
         "({})",
@@ -283,7 +286,7 @@ fn camera(c: &Obj<'_>) -> PyResult<(String, Value)> {
 
 /// scene with instances=true: the evaluated instance occurrences, paged.
 pub fn instances(py: Python<'_>, a: &SceneArgs) -> OpResult {
-    let limit = a.limit.unwrap_or(100).max(1);
+    let limit = a.limit.unwrap_or(100).clamp(1, MAX_ROWS);
     let members: Option<HashSet<String>> = match &a.collection {
         Some(c) => Some(
             by_name(&bpy(py)?.path("data.collections")?, "collection", c)?
@@ -360,6 +363,9 @@ pub fn instances(py: Python<'_>, a: &SceneArgs) -> OpResult {
             per_instancer.len()
         )
     };
+    if a.limit.is_some_and(|l| l > MAX_ROWS) {
+        out.push_str(&format!("(limit capped at {MAX_ROWS}; page with offset)\n"));
+    }
     let mut counts: Vec<(&String, &u64)> = per_instancer.iter().collect();
     counts.sort_by(|x, y| y.1.cmp(x.1).then(x.0.cmp(y.0)));
     if counts.len() > 1 {

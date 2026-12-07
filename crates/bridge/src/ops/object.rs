@@ -980,18 +980,20 @@ fn drape(py: Python<'_>, a: &ObjectArgs, objs: &[Obj<'_>]) -> OpResult {
 }
 
 pub fn run(py: Python<'_>, a: &ObjectArgs) -> OpResult {
+    // Before anything runs: an action without a dry run must not run when one
+    // was asked for.
+    if a.dry_run && a.action != ObjectAction::Delete {
+        return Err(invalid(format!(
+            "dry_run is only for delete; {:?} has no dry run (use batch dry_run to check arguments)",
+            a.action
+        )));
+    }
     if a.action == ObjectAction::Create {
         return create(py, a);
     }
     if a.action == ObjectAction::Select && a.objects.is_empty() {
         select_only(py, &[])?;
         return Ok(Reply::text("Selection cleared."));
-    }
-    if a.dry_run && a.action != ObjectAction::Delete {
-        return Err(invalid(format!(
-            "dry_run is only for delete; {:?} has no dry run (use batch dry_run to check arguments)",
-            a.action
-        )));
     }
     let policy = shared_policy(a)?;
     let objs = if a.action == ObjectAction::Collection
