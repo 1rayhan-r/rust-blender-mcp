@@ -74,13 +74,15 @@ pub fn image_stats(bytes: &[u8]) -> anyhow::Result<ImageStats> {
     })
 }
 
-/// A short verdict for triage.
+/// A short verdict for triage, from the mean luminance and the clipped
+/// share. The near-black share alone says nothing: a subject on a black
+/// background is mostly near black and well exposed.
 pub fn verdict(s: &ImageStats) -> &'static str {
     if s.pixels == 0 {
         "fully transparent"
-    } else if s.near_black_pct >= 50.0 || s.mean_luminance < 0.08 {
+    } else if s.mean_luminance < 0.08 {
         "very dark"
-    } else if s.clipped_pct >= 5.0 || s.mean_luminance > 0.85 {
+    } else if s.mean_luminance > 0.85 || (s.clipped_pct >= 5.0 && s.mean_luminance > 0.5) {
         "overexposed"
     } else if s.mean_luminance < 0.2 {
         "dark"
@@ -98,14 +100,31 @@ pub enum OverlayKind {
 /// Colour of the outlines drawn by OverlayKind::Edges.
 const EDGE_COLOR: [u8; 3] = [255, 40, 200];
 /// Sobel magnitude (on 0..255 luminance) above which a pixel is an edge.
-const EDGE_THRESHOLD: f64 = 96.0;
+const EDGE_THRESHOLD: f32 = 96.0;
 
-fn luma(img: &RgbImage) -> Vec<f64> {
+fn luma(img: &RgbImage) -> Vec<f32> {
     img.pixels()
         .map(|p| {
-            0.2126 * f64::from(p.0[0]) + 0.7152 * f64::from(p.0[1]) + 0.0722 * f64::from(p.0[2])
+            0.2126 * f32::from(p.0[0]) + 0.7152 * f32::from(p.0[1]) + 0.0722 * f32::from(p.0[2])
         })
         .collect()
+}
+
+/// Most pixels an overlay works on: a bigger view (a deep crop zoom) is
+/// scaled down first, which bounds the memory of the edge filter.
+pub const OVERLAY_MAX_PIXELS: u64 = 6_000_000;
+
+/// `w` x `h` scaled down, keeping its shape, to at most `max_pixels`.
+pub fn work_size(w: u32, h: u32, max_pixels: u64) -> (u32, u32) {
+    let pixels = u64::from(w) * u64::from(h);
+    if pixels <= max_pixels {
+        return (w, h);
+    }
+    let k = (max_pixels as f64 / pixels as f64).sqrt();
+    (
+        ((f64::from(w) * k).floor() as u32).max(1),
+        ((f64::from(h) * k).floor() as u32).max(1),
+    )
 }
 
 /// Outline pixels of an image: a Sobel filter on its luminance.
@@ -138,7 +157,23 @@ pub fn overlay(
     kind: OverlayKind,
     opacity: f64,
 ) -> anyhow::Result<Vec<u8>> {
-    let view = flatten(image::load_from_memory(view).context("decoding the view")?);
+    overlay_within(view, photo, crop, kind, opacity, OVERLAY_MAX_PIXELS)
+}
+
+/// Like overlay, on a picture of at most `max_pixels`.
+fn overlay_within(
+    view: &[u8],
+    photo: &[u8],
+    crop: Option<[f64; 4]>,
+    kind: OverlayKind,
+    opacity: f64,
+    max_pixels: u64,
+) -> anyhow::Result<Vec<u8>> {
+    let mut view = flatten(image::load_from_memory(view).context("decoding the view")?);
+    let (vw, vh) = work_size(view.width(), view.height(), max_pixels);
+    if (vw, vh) != view.dimensions() {
+        view = image::imageops::resize(&view, vw, vh, FilterType::Triangle);
+    }
     let mut photo = DynamicImage::ImageRgb8(flatten(
         image::load_from_memory(photo).context("decoding the overlay photo")?,
     ));
@@ -264,6 +299,7 @@ pub fn look_review(
 mod tests {
     use super::*;
     use image::{Rgba, RgbaImage};
+    use serde_json::json;
 
     fn png(img: DynamicImage) -> Vec<u8> {
         let mut out = std::io::Cursor::new(Vec::new());
@@ -376,5 +412,110 @@ mod tests {
         assert_eq!(img.get_pixel(16, 16).0, [0, 0, 255], "photo shows inside");
         assert_eq!(img.get_pixel(8, 16).0, EDGE_COLOR, "edge drawn");
         assert_eq!(img.get_pixel(1, 1).0, [0, 0, 255]);
+    }
+
+    #[test]
+    fn a_huge_view_is_scaled_down_before_the_edge_filter() {
+        assert_eq!(work_size(1920, 1080, OVERLAY_MAX_PIXELS), (1920, 1080));
+        assert_eq!(work_size(100, 50, 5000), (100, 50));
+        let (w, h) = work_size(8192, 4608, OVERLAY_MAX_PIXELS);
+        assert!(u64::from(w) * u64::from(h) <= OVERLAY_MAX_PIXELS);
+        assert!((f64::from(w) / f64::from(h) - 8192.0 / 4608.0).abs() < 0.01);
+        assert_eq!(
+            work_size(u32::MAX, u32::MAX, 10).0.max(1),
+            work_size(u32::MAX, u32::MAX, 10).0
+        );
+        // The overlay itself comes out at the working size.
+        let view = png(DynamicImage::ImageRgb8(RgbImage::from_pixel(
+            400,
+            300,
+            Rgb([90, 90, 90]),
+        )));
+        let photo = png(DynamicImage::ImageRgb8(RgbImage::from_pixel(
+            40,
+            30,
+            Rgb([10, 20, 30]),
+        )));
+        for kind in [OverlayKind::Blend, OverlayKind::Edges] {
+            let out = overlay_within(&view, &photo, None, kind, 0.5, 12_000).unwrap();
+            let (w, h) = image::load_from_memory(&out)
+                .unwrap()
+                .to_rgb8()
+                .dimensions();
+            assert!(w * h <= 12_000 && (w, h) != (400, 300), "{w}x{h}");
+            assert!((f64::from(w) / f64::from(h) - 4.0 / 3.0).abs() < 0.05);
+        }
+    }
+
+    #[test]
+    fn a_subject_on_black_is_not_called_dark() {
+        // 55% black background, a mid-bright subject: mostly near black, fine exposure.
+        let img = RgbImage::from_fn(20, 20, |x, _| {
+            if x < 11 {
+                Rgb([0, 0, 0])
+            } else {
+                Rgb([180, 180, 180])
+            }
+        });
+        let s = image_stats(&png(DynamicImage::ImageRgb8(img))).unwrap();
+        assert!(s.near_black_pct > 50.0);
+        assert_eq!(verdict(&s), "balanced");
+        // A dim subject on black is dark, not very dark.
+        let dim = RgbImage::from_fn(20, 20, |x, _| {
+            if x < 11 {
+                Rgb([0, 0, 0])
+            } else {
+                Rgb([90, 90, 90])
+            }
+        });
+        let s = image_stats(&png(DynamicImage::ImageRgb8(dim))).unwrap();
+        assert_eq!(verdict(&s), "dark");
+        // Specular highlights on a dark subject are not an overexposed image,
+        let spec = RgbImage::from_fn(20, 20, |x, y| {
+            if x < 11 {
+                Rgb([0, 0, 0])
+            } else if y < 3 {
+                Rgb([255, 255, 255])
+            } else {
+                Rgb([140, 140, 140])
+            }
+        });
+        let s = image_stats(&png(DynamicImage::ImageRgb8(spec))).unwrap();
+        assert!(s.clipped_pct >= 5.0);
+        assert_eq!(verdict(&s), "balanced");
+        // but a bright image with a clipped share is.
+        let bright = RgbImage::from_fn(20, 20, |x, _| {
+            if x < 4 {
+                Rgb([255, 255, 255])
+            } else {
+                Rgb([170, 170, 170])
+            }
+        });
+        let s = image_stats(&png(DynamicImage::ImageRgb8(bright))).unwrap();
+        assert_eq!(verdict(&s), "overexposed");
+    }
+
+    #[test]
+    fn look_review_measures_only_the_opaque_pixels_of_real_rgba_tiles() {
+        // What the bridge sends for stats=true: an RGBA PNG whose left half is
+        // opaque white and whose right half is fully transparent.
+        let rgba = RgbaImage::from_fn(8, 4, |x, _| {
+            if x < 4 {
+                Rgba([255, 255, 255, 255])
+            } else {
+                Rgba([0, 0, 0, 0])
+            }
+        });
+        let mut tiles = vec![("tex".to_string(), png(DynamicImage::ImageRgba8(rgba)))];
+        let mut map = serde_json::Map::new();
+        map.insert("stats".into(), json!([{"image": "tex", "size": [8, 4]}]));
+        let line = look_review(&mut tiles, &mut map).unwrap().unwrap();
+        let e = &map["stats"][0];
+        assert_eq!(e["pixels"], 16);
+        assert_eq!(e["mean_luminance"], 1.0);
+        assert_eq!(e["near_black_pct"], 0.0);
+        assert_eq!(e["clipped_pct"], 100.0);
+        assert_eq!(e["verdict"], "overexposed");
+        assert!(line.contains("overexposed"), "{line}");
     }
 }

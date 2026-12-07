@@ -14,6 +14,10 @@ use serde_json::{Value, json};
 pub(crate) const MAX_SHEET_VIEWS: usize = 24;
 /// Longest side the overlay photo is sent at.
 const OVERLAY_SIDE: i64 = 2048;
+/// Largest overlay photo Blender is asked to load: file size in bytes, and
+/// pixels in all.
+const OVERLAY_MAX_BYTES: u64 = 256 << 20;
+const OVERLAY_MAX_PIXELS: i64 = 100_000_000;
 /// Aspect ratios further apart than this (relative) get a warning.
 const ASPECT_TOLERANCE: f64 = 0.01;
 
@@ -142,6 +146,8 @@ pub(crate) fn apply_viewpoint(
     })?;
     let matrix = py.import("mathutils")?.getattr("Matrix")?.call1((rows,))?;
     object.setattr("matrix_world", matrix)?;
+    // A camera's scale shows nowhere: the picture is the same without it.
+    object.setattr("scale", vec![1.0, 1.0, 1.0])?;
     for key in ["type", "sensor_fit"] {
         if let Some(v) = vp[key].as_str() {
             data.setattr(key, v)?;
@@ -302,6 +308,56 @@ pub(crate) fn overlay_mode_name(m: OverlayMode) -> &'static str {
     }
 }
 
+/// Width and height of a PNG or JPEG from its first bytes, so a giant photo
+/// is refused before Blender decodes it. None for other formats.
+pub(crate) fn sniff_dimensions(head: &[u8]) -> Option<(i64, i64)> {
+    let be32 = |b: &[u8]| i64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    if head.len() >= 24 && head.starts_with(b"\x89PNG\r\n\x1a\n") && &head[12..16] == b"IHDR" {
+        return Some((be32(&head[16..20]), be32(&head[20..24])));
+    }
+    if head.starts_with(&[0xFF, 0xD8]) {
+        let mut i = 2;
+        while i + 9 < head.len() {
+            if head[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            let marker = head[i + 1];
+            if marker == 0xFF {
+                i += 1;
+                continue;
+            }
+            // Start-of-frame markers carry the size; C4, C8 and CC do not.
+            if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+                let h = i64::from(u16::from_be_bytes([head[i + 5], head[i + 6]]));
+                let w = i64::from(u16::from_be_bytes([head[i + 7], head[i + 8]]));
+                return Some((w, h));
+            }
+            let len = usize::from(u16::from_be_bytes([head[i + 2], head[i + 3]]));
+            i += 2 + len.max(2);
+        }
+    }
+    None
+}
+
+/// Refuses an overlay photo too big to load or scale safely.
+pub(crate) fn check_overlay_size(path: &str, bytes: u64, w: i64, h: i64) -> Result<(), String> {
+    if bytes > OVERLAY_MAX_BYTES {
+        return Err(format!(
+            "{path} is {} MB: overlay photos are limited to {} MB",
+            bytes >> 20,
+            OVERLAY_MAX_BYTES >> 20
+        ));
+    }
+    if w > 0 && h > 0 && w.saturating_mul(h) > OVERLAY_MAX_PIXELS {
+        return Err(format!(
+            "{path} is {w}x{h}: overlay photos are limited to {} megapixels",
+            OVERLAY_MAX_PIXELS / 1_000_000
+        ));
+    }
+    Ok(())
+}
+
 /// The overlay photo as PNG bytes (at most OVERLAY_SIDE on its longer
 /// side) and its original size. Loads it into a temporary datablock that
 /// is removed again; shows it as stored, not through the film look.
@@ -312,9 +368,19 @@ pub(crate) fn overlay_photo<'py>(
     path: &str,
     png: &std::path::Path,
 ) -> Result<(Vec<u8>, [i64; 2]), OpErr> {
-    if !std::path::Path::new(path).is_file() {
-        return Err(invalid(format!("overlay file not found: {path}")));
+    let meta = std::fs::metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .ok_or_else(|| invalid(format!("overlay file not found: {path}")))?;
+    let mut head = Vec::new();
+    {
+        use std::io::Read;
+        let file =
+            std::fs::File::open(path).map_err(|e| invalid(format!("cannot read {path}: {e}")))?;
+        let _ = file.take(1 << 16).read_to_end(&mut head);
     }
+    let (sw, sh) = sniff_dimensions(&head).unwrap_or((0, 0));
+    check_overlay_size(path, meta.len(), sw, sh).map_err(invalid)?;
     let images = bpy(py)?.path("data.images")?;
     let img = images
         .call_method(
@@ -332,6 +398,7 @@ pub(crate) fn overlay_photo<'py>(
         if w <= 0 || h <= 0 {
             return Err(invalid(format!("{path} has no pixels Blender can read")));
         }
+        check_overlay_size(path, meta.len(), w, h).map_err(invalid)?;
         let longest = w.max(h);
         if longest > OVERLAY_SIDE {
             let k = OVERLAY_SIDE as f64 / longest as f64;
@@ -526,5 +593,40 @@ mod tests {
         assert!(section_frame(&corners, [0.0, 0.0, 1e308], [0.0, 0.0, 1.0]).is_err());
         assert!(section_frame(&corners, [0.0; 3], [0.0, 0.0, 1e308]).is_err());
         assert!(section_frame(&corners, [0.0; 3], [0.0; 3]).is_err());
+    }
+
+    #[test]
+    fn giant_overlay_photos_are_refused() {
+        assert!(check_overlay_size("p.jpg", 5 << 20, 6000, 4000).is_ok());
+        assert!(check_overlay_size("p.jpg", 5 << 20, 0, 0).is_ok());
+        assert!(
+            check_overlay_size("p.jpg", 300 << 20, 100, 100)
+                .unwrap_err()
+                .contains("MB")
+        );
+        let e = check_overlay_size("p.jpg", 1 << 20, 20_000, 20_000).unwrap_err();
+        assert!(e.contains("megapixels"), "{e}");
+        assert!(check_overlay_size("p.jpg", 1, i64::MAX, i64::MAX).is_err());
+    }
+
+    #[test]
+    fn photo_sizes_are_read_from_the_header() {
+        // PNG: signature, IHDR length and tag, then width and height.
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend_from_slice(&6000u32.to_be_bytes());
+        png.extend_from_slice(&4000u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0]);
+        assert_eq!(sniff_dimensions(&png), Some((6000, 4000)));
+        // JPEG: an APP0 segment, then a baseline frame header (height, width).
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        jpeg.extend_from_slice(b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0");
+        jpeg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 8]);
+        jpeg.extend_from_slice(&3000u16.to_be_bytes());
+        jpeg.extend_from_slice(&5000u16.to_be_bytes());
+        jpeg.extend_from_slice(&[3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+        assert_eq!(sniff_dimensions(&jpeg), Some((5000, 3000)));
+        assert_eq!(sniff_dimensions(b"plain text"), None);
+        assert_eq!(sniff_dimensions(&jpeg[..8]), None);
+        assert_eq!(sniff_dimensions(&[]), None);
     }
 }

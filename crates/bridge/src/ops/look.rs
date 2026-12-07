@@ -599,7 +599,12 @@ fn shoot<'py>(
     // writes it faster.
     let as_png = matches!(view, LookView::Image | LookView::Compare);
     saved.set(&image, "file_format", if as_png { "PNG" } else { "JPEG" })?;
-    saved.try_set(&image, "color_mode", "RGB");
+    // Statistics leave transparent pixels out, so the picture keeps its alpha.
+    saved.try_set(
+        &image,
+        "color_mode",
+        if as_png && a.stats { "RGBA" } else { "RGB" },
+    );
     if as_png {
         saved.try_set(&image, "compression", 15);
     } else {
