@@ -1808,7 +1808,8 @@ r = C.scene.render\n\
 r.use_border, r.image_settings.file_format, C.scene.view_settings.view_transform, \
 sh.light, sh.color_type, sh.studio_light, len(D.materials), len(D.images), len(D.objects), \
 len(D.cameras), round(cam.clip_start, 4), round(cam.clip_end, 4), len(cube.modifiers), \
-C.scene.eevee.taa_render_samples)"});
+C.scene.eevee.taa_render_samples, C.scene.cycles.device, C.scene.cycles.samples, \
+C.scene.cycles.use_denoising)"});
     let before = mcp.ok("exec", state.clone()).text;
     assert!(before.contains("'Material'"), "{before}");
 
@@ -1866,7 +1867,11 @@ C.scene.eevee.taa_render_samples)"});
                     "only the edges are drawn: {wires} vs {solid_pixels} bright pixels"
                 );
             }
-            _ => {}
+            "uv_checker" => {
+                let spread = c.iter().max().unwrap() - c.iter().min().unwrap();
+                assert!(spread > 25, "UV checker has a colored grid, got {c:?}");
+            }
+            _ => unreachable!(),
         }
     }
     assert_eq!(

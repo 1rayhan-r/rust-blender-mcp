@@ -65,6 +65,52 @@ fn forget(info: &InstanceFile) {
     let _ = std::fs::remove_file(instances_dir().join(format!("{}.json", info.pid)));
 }
 
+#[cfg(target_os = "macos")]
+fn macos_bundle_version(bundle: &Path) -> Option<Vec<u32>> {
+    // plutil reads both binary and XML property lists without launching Blender.
+    let result = std::process::Command::new("/usr/bin/plutil")
+        .args(["-extract", "CFBundleShortVersionString", "raw", "-o", "-"])
+        .arg(bundle.join("Contents/Info.plist"))
+        .output()
+        .ok()?;
+    if !result.status.success() {
+        return None;
+    }
+    std::str::from_utf8(&result.stdout)
+        .ok()?
+        .trim()
+        .split('.')
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()
+}
+
+fn bundled_blenders(root: &Path, executable: &str) -> Vec<(Vec<u32>, PathBuf)> {
+    std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let bundle = entry.path();
+            let exe = bundle.join(executable);
+            if !name.to_lowercase().starts_with("blender") || !exe.is_file() {
+                return None;
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(version) = macos_bundle_version(&bundle) {
+                return Some((version, exe));
+            }
+            let version = name
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|p| p.parse().ok())
+                .collect();
+            Some((version, exe))
+        })
+        .collect()
+}
+
 /// Locates the Blender executable: explicit path, BLENDER_PATH, the newest
 /// install in the standard location, then PATH.
 pub fn find_blender(explicit: Option<&Path>) -> anyhow::Result<PathBuf> {
@@ -74,33 +120,23 @@ pub fn find_blender(explicit: Option<&Path>) -> anyhow::Result<PathBuf> {
         }
         bail!("Blender not found at {}", p.display());
     }
-    let mut candidates: Vec<(Vec<u32>, PathBuf)> = Vec::new();
-    let mut scan = |root: PathBuf, exe: &str| {
-        for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let exe = entry.path().join(exe);
-            if name.to_lowercase().starts_with("blender") && exe.is_file() {
-                let version = name
-                    .split(|c: char| !c.is_ascii_digit())
-                    .filter_map(|p| p.parse().ok())
-                    .collect();
-                candidates.push((version, exe));
-            }
-        }
-    };
-    if cfg!(windows) {
-        for var in ["ProgramFiles", "ProgramW6432"] {
-            if let Ok(pf) = std::env::var(var) {
-                scan(PathBuf::from(pf).join("Blender Foundation"), "blender.exe");
-            }
-        }
+    let candidates = if cfg!(windows) {
+        ["ProgramFiles", "ProgramW6432"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .flat_map(|dir| {
+                bundled_blenders(
+                    &PathBuf::from(dir).join("Blender Foundation"),
+                    "blender.exe",
+                )
+            })
+            .collect()
     } else if cfg!(target_os = "macos") {
-        scan(PathBuf::from("/Applications"), "Contents/MacOS/Blender");
+        bundled_blenders(Path::new("/Applications"), "Contents/MacOS/Blender")
     } else {
-        scan(PathBuf::from("/opt"), "blender");
-    }
-    candidates.sort();
-    if let Some((_, exe)) = candidates.pop() {
+        bundled_blenders(Path::new("/opt"), "blender")
+    };
+    if let Some((_, exe)) = candidates.into_iter().max() {
         return Ok(exe);
     }
     let name = if cfg!(windows) {
@@ -115,6 +151,35 @@ pub fn find_blender(explicit: Option<&Path>) -> anyhow::Result<PathBuf> {
                 .find(|p| p.is_file())
         })
         .ok_or_else(|| anyhow!("Blender not found. Pass --blender or set BLENDER_PATH."))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn ranks_macos_blender_bundles_by_their_installed_versions() {
+    let root = std::env::temp_dir().join(format!("bmcp_blender_discovery_{}", std::process::id()));
+    let executable = "Contents/MacOS/Blender";
+    for (name, version) in [
+        ("Blender.app", "5.3.0"),
+        ("Blender 5.2.5.app", "5.2.5"),
+        ("Blender 9.0.0.app", "5.2.0"),
+    ] {
+        let bundle = root.join(name);
+        std::fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
+        std::fs::write(bundle.join(executable), []).unwrap();
+        std::fs::write(
+            bundle.join("Contents/Info.plist"),
+            format!(
+                r#"<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>{version}</string></dict></plist>"#
+            ),
+        )
+        .unwrap();
+    }
+    let selected = bundled_blenders(&root, executable).into_iter().max();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(
+        selected,
+        Some((vec![5, 3, 0], root.join("Blender.app").join(executable)))
+    );
 }
 
 /// Name of this platform in release assets and in the extension manifest.

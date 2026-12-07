@@ -621,9 +621,21 @@ fn shoot<'py>(
         match a.shading {
             Shading::Rendered => saved.set(&render, "engine", eevee_id(&render))?,
             Shading::FaceOrientation | Shading::UvChecker => {
-                saved.set(&render, "engine", eevee_id(&render))?;
-                if let Ok(eevee) = scene.g("eevee") {
-                    saved.try_set(&eevee, "taa_render_samples", 4);
+                let (major, _, _): (u32, u32, u32) = bpy.path("app.version")?.extract()?;
+                // Eevee gained view-layer material overrides in Blender 5.0.
+                // Use Cycles on 4.x so the diagnostic works without replacing
+                // materials on objects or shared meshes.
+                if major < 5 {
+                    saved.set(&render, "engine", "CYCLES")?;
+                    let cycles = scene.g("cycles")?;
+                    saved.set(&cycles, "device", "CPU")?;
+                    saved.set(&cycles, "samples", 4)?;
+                    saved.set(&cycles, "use_denoising", false)?;
+                } else {
+                    saved.set(&render, "engine", eevee_id(&render))?;
+                    if let Ok(eevee) = scene.g("eevee") {
+                        saved.try_set(&eevee, "taa_render_samples", 4);
+                    }
                 }
                 true_colors(scene, saved)?;
                 let mat = diagnostic_material(py, a.shading, temps)?;
