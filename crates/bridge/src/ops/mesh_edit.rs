@@ -744,8 +744,15 @@ fn edit<'py>(
                 Some(s) if s > 0.0 => s,
                 Some(_) => return Err(invalid("voxel_size must be positive")),
                 None => {
+                    // The modifier works in the object's own units: undo the scale.
                     let d: Vec<f64> = o.g("dimensions")?.extract()?;
-                    (d.iter().cloned().fold(0.0, f64::max) / 64.0).max(1e-4)
+                    let s: Vec<f64> = o.g("scale")?.extract()?;
+                    let local = d
+                        .iter()
+                        .zip(&s)
+                        .map(|(d, s)| d / s.abs().max(1e-9))
+                        .fold(0.0, f64::max);
+                    (local / 64.0).max(1e-4)
                 }
             };
             through_modifier(
@@ -831,7 +838,7 @@ fn edit<'py>(
                     "geom" => geom,
                     "offset" => width,
                     "offset_type" => "OFFSET",
-                    "segments" => a.segments.unwrap_or(1).max(1),
+                    "segments" => a.segments.unwrap_or(1).clamp(1, 100),
                     "profile" => a.profile.unwrap_or(0.5).clamp(0.0, 1.0),
                     "affect" => if verts_only { "VERTICES" } else { "EDGES" },
                     "clamp_overlap" => true);
@@ -934,9 +941,19 @@ pub fn run(py: Python<'_>, a: &MeshEditArgs) -> OpResult {
     update(py);
     let mut lines = Vec::new();
     let mut report = Vec::new();
+    let mut edited_data = std::collections::HashSet::new();
     for o in &objs {
         let name = o.string("name")?;
         let mesh = o.g("data")?;
+        // Objects that share one mesh are edited once, not once per object.
+        if let Ok(data_name) = mesh.string("name")
+            && !edited_data.insert(data_name.clone())
+        {
+            lines.push(format!(
+                "{name}: shares mesh '{data_name}' with an object edited above, already done"
+            ));
+            continue;
+        }
         let before = mesh_counts(&mesh)?;
         let done = one(py, a, o, cutter.as_ref())?;
         let mesh = o.g("data")?;

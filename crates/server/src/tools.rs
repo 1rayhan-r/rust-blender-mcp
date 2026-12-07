@@ -194,9 +194,15 @@ impl BlenderServer {
         progress: Option<Progress>,
     ) -> Result<Reply, CallToolResult> {
         let client = self.sessions.client().await.map_err(|e| {
-            error_result(format!(
-                "{e:#}\nOpen Blender with the rust-blender-mcp extension enabled, or call the session tool with action=launch."
-            ))
+            error_result(if self.sessions.cfg.remote.is_some() {
+                format!(
+                    "{e:#}\nCheck that the remote Blender is running with BMCP_TCP_LISTEN set, and that --token (BMCP_TOKEN) is the token of its current process: it changes every time Blender starts."
+                )
+            } else {
+                format!(
+                    "{e:#}\nOpen Blender with the rust-blender-mcp extension enabled, or call the session tool with action=launch."
+                )
+            })
         })?;
         match client.call(op, progress).await {
             Ok(reply) => Ok(reply),
@@ -362,6 +368,11 @@ impl BlenderServer {
                 if self.sessions.cfg.read_only {
                     return Ok(error_result("Denied: the server is in read-only mode."));
                 }
+                if self.sessions.cfg.remote.is_some() {
+                    return Ok(error_result(
+                        "render start needs the server and Blender to share a disk, which a --connect session does not guarantee; use action=run, which renders inside the remote Blender.",
+                    ));
+                }
                 let ckpt = std::env::temp_dir().join(format!(
                     "bmcp_ckpt_{}_{}.blend",
                     std::process::id(),
@@ -427,13 +438,18 @@ impl BlenderServer {
                     Ok(v) => v,
                     Err(e) => return Ok(error_result(format!("{e:#}"))),
                 };
+                if max_side == 0 {
+                    let mut res = text_result(format!("Render job {id}: {}.", path.display()));
+                    res.structured_content = Some(data);
+                    return Ok(res);
+                }
                 let bytes = match std::fs::read(&path) {
                     Ok(b) => b,
                     Err(e) => return Ok(error_result(format!("reading {}: {e}", path.display()))),
                 };
                 let crop = args.crop;
                 let encoded = tokio::task::spawn_blocking(move || {
-                    crate::images::crop_preview(&bytes, crop, max_side.max(1))
+                    crate::images::crop_preview(&bytes, crop, max_side)
                 })
                 .await
                 .map_err(|e| McpError::internal_error(e.to_string(), None))?;
@@ -531,7 +547,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Export to glTF/GLB, FBX, OBJ, STL, PLY, USD or Alembic. Presets set axes, scale and options for the destination: unity, unreal, godot, web, print; triangulate, unit_scale, axis_forward and axis_up map to each format's own options. verify_reimport reads the written file back and reports whether its objects, triangles and materials match, leaving the scene untouched. Exports the given objects, else the selection, else the scene; the selection is left as it was."
+        description = "Export to glTF/GLB, FBX, OBJ, STL, PLY, USD or Alembic. Presets set axes, scale and options for the destination: unity, unreal, godot, web, print; triangulate, unit_scale, axis_forward and axis_up map to each format's own options. verify_reimport reads the written file back and reports whether its objects, triangles and materials match, leaving the scene untouched. Exports the given objects, else the selected ones when selected=true, else the whole scene; the selection is left as it was."
     )]
     async fn export(
         &self,
@@ -601,6 +617,11 @@ impl BlenderServer {
                 };
                 if self.sessions.cfg.read_only {
                     return Ok(error_result("Denied: the server is in read-only mode."));
+                }
+                if self.sessions.cfg.remote.is_some() {
+                    return Ok(error_result(
+                        "assets import downloads files to this machine, which the remote Blender cannot read; search works, import does not over --connect.",
+                    ));
                 }
                 let (id2, res) = (id.clone(), args.resolution.clone());
                 let fetched =
@@ -696,7 +717,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Process meshes in one call: merge by distance, recalculate or flip normals, triangulate, tris to quads, decimate to a ratio or triangle count, subdivide, voxel remesh, fill holes, delete loose geometry, remove degenerates, limited dissolve, shade smooth/flat/auto, convex hull, boolean with another object (applied, or kept as a live modifier), symmetrize, and modelling on parts of a mesh: extrude, inset, bevel, set_face_material, set_sharp. select restricts an edit to faces, edges or vertices by index, material or bounding box. preserve_normals keeps custom split normals through triangulate, dissolve and shade_auto. Reports counts before and after. The fixes for what check reports."
+        description = "Process meshes in one call: merge by distance, recalculate or flip normals, triangulate, tris to quads, decimate to a ratio or triangle count, subdivide, voxel remesh, fill holes, delete loose geometry, remove degenerates, limited dissolve, shade smooth/flat/auto, convex hull, boolean with another object (applied, or kept as a live modifier), symmetrize, separate loose parts or by material, and modelling on parts of a mesh: extrude, inset, bevel, set_face_material, set_sharp. select restricts an edit to faces, edges or vertices by index, material or bounding box. preserve_normals keeps custom split normals through triangulate, dissolve and shade_auto. Reports counts before and after. The fixes for what check reports."
     )]
     async fn mesh_edit(
         &self,
@@ -843,7 +864,9 @@ impl BlenderServer {
                 let active = self.sessions.active_pid().await;
                 let found = discover();
                 if found.is_empty() {
-                    text_result("No Blender instances are running. Use action=launch to start one.")
+                    text_result(
+                        "No local Blender instances are running. Use action=launch to start one.",
+                    )
                 } else {
                     let lines: Vec<String> = found
                         .iter()

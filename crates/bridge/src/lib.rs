@@ -69,9 +69,9 @@ fn start_inner(py: Python<'_>, headless: bool) -> PyResult<String> {
             .collect(),
         tcp: started.shared.tcp.map(|a| a.to_string()),
     };
-    std::fs::write(
+    write_private(
         &info_path,
-        serde_json::to_vec_pretty(&info).map_err(io_err)?,
+        &serde_json::to_vec_pretty(&info).map_err(io_err)?,
     )
     .map_err(io_err)?;
 
@@ -176,4 +176,17 @@ fn bmcp_bridge(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(connection_count, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
+}
+
+/// Writes the instance file, which holds the token, readable by this user only.
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(bytes)
 }

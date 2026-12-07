@@ -74,6 +74,36 @@ impl JobRecord {
     }
 }
 
+/// Deletes the checkpoint of a job that never got as far as a running worker.
+struct CheckpointGuard(Option<PathBuf>);
+
+impl Drop for CheckpointGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// The PNG file a render writes for `requested`: any other extension is replaced.
+fn png_path(requested: &Path) -> PathBuf {
+    const IMAGE_EXTENSIONS: [&str; 11] = [
+        "png", "jpg", "jpeg", "exr", "tif", "tiff", "bmp", "tga", "hdr", "webp", "jp2",
+    ];
+    let extension = requested.extension().and_then(|e| e.to_str());
+    match extension {
+        Some(e) if e.eq_ignore_ascii_case("png") => requested.to_path_buf(),
+        Some(e) if IMAGE_EXTENSIONS.iter().any(|k| e.eq_ignore_ascii_case(k)) => {
+            requested.with_extension("png")
+        }
+        _ => {
+            let mut name = requested.as_os_str().to_owned();
+            name.push(".png");
+            PathBuf::from(name)
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct RenderJobs {
     jobs: Mutex<HashMap<String, JobRecord>>,
@@ -90,12 +120,23 @@ impl RenderJobs {
         checkpoint: PathBuf,
         a: &RenderArgs,
     ) -> anyhow::Result<Value> {
+        let mut checkpoint_guard = CheckpointGuard(Some(checkpoint.clone()));
         let blender = find_blender(blender_explicit)?;
         let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let id = format!("render-{}-{seq}", std::process::id());
-        let output = match &a.output {
+        let requested = match &a.output {
             Some(p) => PathBuf::from(p),
             None => std::env::temp_dir().join(format!("bmcp_{id}.png")),
+        };
+        // The worker always writes PNG. A frame range writes one file per
+        // frame, named <output><frame number>.png; the first one is reported.
+        let still = png_path(&requested);
+        let output = match a.frames {
+            Some([first, _, _]) => {
+                let stem = still.with_extension("");
+                PathBuf::from(format!("{}{first:04}.png", stem.display()))
+            }
+            None => still.clone(),
         };
         if let Some(dir) = output.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -107,7 +148,7 @@ impl RenderJobs {
             "camera": a.camera,
             "frame": a.frame,
             "frames": a.frames,
-            "output": output.to_string_lossy(),
+            "output": still.with_extension("").to_string_lossy(),
         });
         let cfg_lit = serde_json::to_string(&cfg.to_string())?;
         let script = [
@@ -127,6 +168,8 @@ impl RenderJobs {
             "    s.camera = cam",
             "if s.camera is None: raise RuntimeError('scene has no active camera')",
             "s.render.use_file_extension = True",
+            "if hasattr(s.render.image_settings, 'media_type'): s.render.image_settings.media_type = 'IMAGE'",
+            "s.render.image_settings.file_format = 'PNG'",
             "if cfg['frames']:",
             "    a, b, step = cfg['frames']",
             "    for f in range(int(a), int(b) + 1, max(1, int(step))):",
@@ -152,6 +195,8 @@ impl RenderJobs {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("spawning background render worker {}", blender.display()))?;
+        // From here the supervisor task deletes the checkpoint when the worker ends.
+        checkpoint_guard.0 = None;
 
         let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
         let rec = JobRecord {
@@ -228,7 +273,6 @@ impl RenderJobs {
                 job.log_tail = tail;
                 job.cancel_tx = None;
                 job.exit_code = status.and_then(|s| s.code());
-                job.size_bytes = std::fs::metadata(&job.output).ok().map(|m| m.len());
                 job.state = if cancelled {
                     JobState::Cancelled
                 } else if status.is_some_and(|s| s.success()) {
@@ -236,6 +280,10 @@ impl RenderJobs {
                 } else {
                     JobState::Failed
                 };
+                // A failed or cancelled job may leave an older file at the same path.
+                job.size_bytes = (job.state == JobState::Succeeded)
+                    .then(|| std::fs::metadata(&job.output).ok().map(|m| m.len()))
+                    .flatten();
             }
         });
 
@@ -303,8 +351,11 @@ impl RenderJobs {
         let job = map
             .get(job_id)
             .with_context(|| format!("unknown render job '{job_id}'"))?;
-        if job.state == JobState::Running {
-            bail!("render job '{job_id}' is still running");
+        if job.state != JobState::Succeeded {
+            bail!(
+                "render job '{job_id}' is {}: there is no finished image",
+                job.state.as_str()
+            );
         }
         if !job.output.is_file() {
             bail!(
@@ -313,5 +364,39 @@ impl RenderJobs {
             );
         }
         Ok((job.output.clone(), job.to_json()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_output_is_always_a_png_path() {
+        for (given, want) in [
+            ("a/shot.png", "a/shot.png"),
+            ("a/shot.PNG", "a/shot.PNG"),
+            ("a/shot.jpg", "a/shot.png"),
+            ("a/shot.exr", "a/shot.png"),
+            ("a/shot", "a/shot.png"),
+            ("a/shot.v2", "a/shot.v2.png"),
+        ] {
+            assert_eq!(png_path(Path::new(given)), PathBuf::from(want), "{given}");
+        }
+    }
+
+    #[test]
+    fn checkpoint_guard_removes_the_file_unless_disarmed() {
+        let dir = std::env::temp_dir().join(format!("bmcp_guard_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (gone, kept) = (dir.join("gone.blend"), dir.join("kept.blend"));
+        std::fs::write(&gone, b"x").unwrap();
+        std::fs::write(&kept, b"x").unwrap();
+        drop(CheckpointGuard(Some(gone.clone())));
+        let mut disarmed = CheckpointGuard(Some(kept.clone()));
+        disarmed.0 = None;
+        drop(disarmed);
+        assert!(!gone.exists() && kept.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

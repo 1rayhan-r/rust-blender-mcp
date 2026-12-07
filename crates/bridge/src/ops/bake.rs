@@ -93,6 +93,21 @@ fn bake<'py>(py: Python<'py>, a: &BakeArgs, saved: &mut Saved<'py>) -> OpResult 
         )));
     }
     let size = a.size.unwrap_or(1024).clamp(16, 16384);
+    // Refuse an unusable output before the bake, which can take minutes.
+    if let Some(path) = &a.output {
+        let ext = std::path::Path::new(path)
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if !matches!(
+            ext.as_str(),
+            "png" | "jpg" | "jpeg" | "exr" | "tga" | "tif" | "tiff"
+        ) {
+            return Err(invalid(format!(
+                "cannot save a bake as '.{ext}' (png, jpg, exr, tga, tif)"
+            )));
+        }
+    }
     let is_data = !matches!(
         kind.as_str(),
         "DIFFUSE" | "COMBINED" | "EMIT" | "ENVIRONMENT" | "GLOSSY" | "TRANSMISSION"

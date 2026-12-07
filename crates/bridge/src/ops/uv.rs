@@ -291,8 +291,18 @@ pub fn run(py: Python<'_>, a: &UvArgs) -> OpResult {
         _ => None,
     };
     let mut lines = Vec::new();
+    let mut done_data = std::collections::HashSet::new();
     for o in &objs {
         let name = o.string("name")?;
+        // Objects that share one mesh share its UVs: handle them once.
+        if let Ok(data_name) = o.g("data").and_then(|d| d.string("name"))
+            && !done_data.insert(data_name.clone())
+        {
+            lines.push(format!(
+                "{name}: shares mesh '{data_name}' with an object handled above, already done"
+            ));
+            continue;
+        }
         prepare_layer(py, a, o)?;
         let how = match a.method {
             UvMethod::Planar => Some(planar(a, o)?),

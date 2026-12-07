@@ -6,7 +6,7 @@ use crate::ops::io::{call_op, op_kwargs};
 use crate::ops::look::bounds;
 use crate::ops::measure::{Surfaces, clearance, depsgraph, j3, r6, tilt_deg, unit, world_points};
 use crate::ops::util::{
-    assign_material, ensure_collection, matrix, move_to_collection, object_mode, rad,
+    assign_material, ensure_collection, matrix, move_to_collection, object_mode, rad, real_users,
     remove_orphans, select_only, set_parent, update,
 };
 use crate::px::{Obj, Px, bpy, foreach_get_f32, foreach_set_f32, json_to_py, num, py_to_json};
@@ -651,7 +651,7 @@ fn guard_shared(
     let mut originals = Vec::new();
     for o in objs {
         let Some(d) = o.opt("data")? else { continue };
-        let users = d.i("users")?;
+        let users = real_users(&d)?;
         if users <= 1 {
             continue;
         }
@@ -857,7 +857,7 @@ fn project_vertices(
             "'{name}' has shape keys: vertex_project would only move the basis; use a rigid mode"
         )));
     }
-    if data.i("users")? > 1 {
+    if real_users(&data)? > 1 {
         data = data.call_method0("copy")?;
         o.setattr("data", &data)?;
     }
@@ -1057,13 +1057,15 @@ pub fn run(py: Python<'_>, a: &ObjectArgs) -> OpResult {
         ObjectAction::Delete => delete(py, &objs),
         ObjectAction::Parent => {
             update(py);
-            let parent = match a
-                .parent
-                .as_deref()
-                .filter(|p| !p.is_empty() && *p != "none")
-            {
-                Some(p) => Some(lookup::object(py, p)?),
-                None => None,
+            let Some(wanted) = a.parent.as_deref() else {
+                return Err(invalid(
+                    "parent needs parent: an object name, or \"\" (or \"none\") to clear the parent",
+                ));
+            };
+            let parent = if wanted.is_empty() || wanted == "none" {
+                None
+            } else {
+                Some(lookup::object(py, wanted)?)
             };
             for o in &objs {
                 set_parent(o, parent.as_ref())?;
@@ -1288,7 +1290,7 @@ pub fn run(py: Python<'_>, a: &ObjectArgs) -> OpResult {
             let old = objs[0].string("name")?;
             objs[0].setattr("name", name)?;
             if let Some(d) = objs[0].opt("data")?
-                && d.i("users")? == 1
+                && real_users(&d)? == 1
             {
                 d.setattr("name", name)?;
             }

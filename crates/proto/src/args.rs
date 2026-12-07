@@ -95,7 +95,10 @@ impl Op {
             Op::Object(_) | Op::Set(_) | Op::MeshEdit(_) | Op::Bake(_) => true,
             // Plain staging always changes the scene; only listing viewpoints reads.
             Op::Stage(a) => a.viewpoint_action.is_none() || !is_list(&a.viewpoint_action),
-            Op::Exec(a) => !a.read_only,
+            // ExecArgs.read_only is chosen by the caller and only skips the undo
+            // step and the diff: it does not limit what a script may do, so it
+            // cannot make exec count as non-mutating.
+            Op::Exec(_) => true,
             Op::Nodes(a) => matches!(a.action, NodesAction::Apply),
             Op::File(a) => match a.action {
                 FileAction::Info | FileAction::Deps | FileAction::Validate => false,
@@ -137,6 +140,7 @@ pub struct ExecArgs {
     #[serde(default)]
     pub label: Option<String>,
     /// Set when the script only inspects: skips the undo step and the diff.
+    /// It does not limit the script, so a read-only server refuses exec anyway.
     #[serde(default)]
     pub read_only: bool,
     /// Seconds before the script is interrupted (default 300, 0 = no limit).
@@ -1264,7 +1268,8 @@ pub struct BakeArgs {
     #[serde(default)]
     pub image: Option<String>,
     /// Wire the result into the object's material (normal map or base
-    /// colour) when the kind allows it (default true).
+    /// colour) when the kind allows it. Default: true when baking from other
+    /// objects, false for a bake of the object itself.
     #[serde(default)]
     pub connect: Option<bool>,
     /// Longer side of the image returned to you (default 768, 0 = none).
@@ -1763,5 +1768,18 @@ mod tests {
         let f: FileArgs = serde_json::from_str(r#"{"action": "validate"}"#).unwrap();
         assert_eq!(f.action, FileAction::Validate);
         assert!(!f.atomic && !f.cold_reopen);
+    }
+
+    #[test]
+    fn exec_counts_as_mutating_whatever_its_read_only_flag() {
+        // The flag is the caller's own and only skips the undo step.
+        for read_only in [false, true] {
+            let op = Op::Exec(ExecArgs {
+                code: "1".into(),
+                read_only,
+                ..Default::default()
+            });
+            assert!(op.mutates(), "read_only={read_only}");
+        }
     }
 }

@@ -3,8 +3,8 @@
 //! Python: they only push jobs on a queue that the main thread drains.
 
 use bmcp_proto::{
-    BridgeMsg, ClientMsg, ExecPolicy, Hello, HelloAck, Op, PROTO_VERSION, TCP_LISTEN_ENV,
-    read_frame, socket_name, write_frame,
+    BridgeMsg, ClientMsg, ExecPolicy, FailKind, Failure, HELLO_MAX_FRAME, Hello, HelloAck, Op,
+    PROTO_VERSION, TCP_LISTEN_ENV, read_frame, read_frame_limited, socket_name, write_frame,
 };
 use crossbeam_channel::{Receiver, Sender};
 use interprocess::local_socket::{ListenerOptions, Stream, prelude::*};
@@ -46,7 +46,13 @@ impl Write for &Wire {
 }
 
 /// A TCP peer has this long to authenticate before it is dropped.
+/// The whole TCP handshake must finish within this time.
 const TCP_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// A peer that stops reading for this long is dropped instead of freezing the
+/// main thread, which sends the replies.
+const TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Connections allowed to sit in the handshake at once.
+const MAX_HANDSHAKES: usize = 32;
 
 pub struct Conn {
     pub id: u64,
@@ -67,7 +73,29 @@ impl Conn {
             return;
         }
         let _guard = self.write.lock().unwrap_or_else(|p| p.into_inner());
-        if write_frame(&mut &*self.stream, msg).is_err() {
+        let sent = match write_frame(&mut &*self.stream, msg) {
+            // Too big to frame: nothing was written, so the connection is fine.
+            // Tell the client why instead of leaving it waiting for a reply.
+            Err(bmcp_proto::ProtoError::TooLarge(size)) => match msg {
+                BridgeMsg::Done { id, .. } => write_frame(
+                    &mut &*self.stream,
+                    &BridgeMsg::Done {
+                        id: *id,
+                        result: Err(Failure::new(
+                            FailKind::Invalid,
+                            format!(
+                                "the reply is {} MiB, over the {} MiB limit; ask for less (a smaller range, fewer objects)",
+                                size >> 20,
+                                bmcp_proto::MAX_FRAME >> 20
+                            ),
+                        )),
+                    },
+                ),
+                BridgeMsg::Progress { .. } => Ok(()),
+            },
+            other => other,
+        };
+        if sent.is_err() {
             self.alive.store(false, Ordering::Relaxed);
         }
     }
@@ -112,6 +140,8 @@ pub struct Shared {
     queue: Sender<Job>,
     pub shutdown: AtomicBool,
     pub connections: AtomicUsize,
+    /// Connections that have not finished the handshake yet.
+    handshaking: AtomicUsize,
     pub ever_connected: AtomicBool,
     pub last_disconnect: Mutex<Option<Instant>>,
     jobs: Mutex<Jobs>,
@@ -216,11 +246,16 @@ fn accept_loop<S>(
         let Ok(wire) = incoming.and_then(wrap) else {
             continue;
         };
+        if sh.handshaking.fetch_add(1, Ordering::SeqCst) >= MAX_HANDSHAKES {
+            sh.handshaking.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        }
+        let slot = HandshakeSlot(Some(sh.clone()));
         let sh = sh.clone();
         let _ = std::thread::Builder::new()
             .name("bmcp-conn".into())
             .spawn(move || {
-                if let Err(e) = serve(wire, sh) {
+                if let Err(e) = serve(wire, sh, slot) {
                     eprintln!("rust-blender-mcp bridge: connection error: {e}");
                 }
             });
@@ -230,7 +265,38 @@ fn accept_loop<S>(
 fn wrap_tcp(stream: TcpStream) -> io::Result<Wire> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(TCP_HELLO_TIMEOUT))?;
+    stream.set_write_timeout(Some(TCP_WRITE_TIMEOUT))?;
     Ok(Wire::Tcp(stream))
+}
+
+/// Counts a connection as handshaking until it is authenticated or dropped.
+struct HandshakeSlot(Option<Arc<Shared>>);
+
+impl Drop for HandshakeSlot {
+    fn drop(&mut self) {
+        if let Some(sh) = self.0.take() {
+            sh.handshaking.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Reads a TCP stream until a fixed deadline, so a peer cannot hold the
+/// handshake open by sending one byte at a time.
+struct Deadline<'a> {
+    tcp: &'a TcpStream,
+    until: Instant,
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self
+            .until
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))?;
+        self.tcp.set_read_timeout(Some(left))?;
+        (&*self.tcp).read(buf)
+    }
 }
 
 pub fn start(blender_version: String, headless: bool) -> io::Result<Started> {
@@ -252,6 +318,7 @@ pub fn start(blender_version: String, headless: bool) -> io::Result<Started> {
         queue,
         shutdown: AtomicBool::new(false),
         connections: AtomicUsize::new(0),
+        handshaking: AtomicUsize::new(0),
         ever_connected: AtomicBool::new(false),
         last_disconnect: Mutex::new(None),
         jobs: Mutex::new(Jobs::default()),
@@ -287,8 +354,21 @@ pub fn poke(shared: &Shared) {
     }
 }
 
-fn serve(stream: Wire, sh: Arc<Shared>) -> Result<(), bmcp_proto::ProtoError> {
-    let hello: Hello = read_frame(&mut &stream)?;
+fn serve(
+    stream: Wire,
+    sh: Arc<Shared>,
+    mut slot: HandshakeSlot,
+) -> Result<(), bmcp_proto::ProtoError> {
+    let hello: Hello = match &stream {
+        Wire::Tcp(tcp) => read_frame_limited(
+            &mut Deadline {
+                tcp,
+                until: Instant::now() + TCP_HELLO_TIMEOUT,
+            },
+            HELLO_MAX_FRAME,
+        )?,
+        Wire::Local(_) => read_frame_limited(&mut &stream, HELLO_MAX_FRAME)?,
+    };
     let error = if hello.proto != PROTO_VERSION {
         Some(format!(
             "protocol mismatch: bridge speaks v{PROTO_VERSION}, client v{}; reinstall the extension",
@@ -300,9 +380,9 @@ fn serve(stream: Wire, sh: Arc<Shared>) -> Result<(), bmcp_proto::ProtoError> {
         None
     };
     let ok = error.is_none();
-    write_frame(
-        &mut &stream,
-        &HelloAck {
+    // An unauthenticated peer learns nothing about this Blender.
+    let ack = if ok {
+        HelloAck {
             ok,
             error,
             blender_version: sh.blender_version.clone(),
@@ -313,11 +393,25 @@ fn serve(stream: Wire, sh: Arc<Shared>) -> Result<(), bmcp_proto::ProtoError> {
                 .iter()
                 .map(|c| c.to_string())
                 .collect(),
-        },
-    )?;
+        }
+    } else {
+        HelloAck {
+            ok,
+            error,
+            blender_version: String::new(),
+            bridge_version: env!("CARGO_PKG_VERSION").into(),
+            headless: false,
+            pid: 0,
+            capabilities: Vec::new(),
+        }
+    };
+    write_frame(&mut &stream, &ack)?;
     if !ok {
         return Ok(());
     }
+    slot.0.take().inspect(|sh| {
+        sh.handshaking.fetch_sub(1, Ordering::SeqCst);
+    });
     if let Wire::Tcp(tcp) = &stream {
         // Authenticated: requests may now be far apart.
         tcp.set_read_timeout(None)?;

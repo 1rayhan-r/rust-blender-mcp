@@ -3180,6 +3180,25 @@ fn tcp_remote_bridge_and_deterministic_scatter() {
     );
     drop(intruder);
 
+    // A peer that announces a huge frame before authenticating is cut off at
+    // once, and the bridge keeps serving the next client.
+    {
+        use std::io::{Read, Write};
+        let mut raw = std::net::TcpStream::connect(tcp).unwrap();
+        raw.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        raw.write_all(&0x1FFF_FFFFu32.to_le_bytes()).unwrap();
+        match raw.read(&mut [0u8; 16]) {
+            Ok(0) => {}
+            Err(e)
+                if !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) => {}
+            other => panic!("the bridge kept an oversized pre-auth frame open: {other:?}"),
+        }
+    }
+
     let mut remote = Mcp::start_with(&["--connect", tcp, "--token", token]);
     let seen = remote.ok("scene", json!({}));
     assert!(
@@ -3192,6 +3211,13 @@ fn tcp_remote_bridge_and_deterministic_scatter() {
         json!({"action": "create", "kind": "cube", "name": "TCP_Cube", "location": [0, 0, 3]}),
     );
     assert!(made.text.contains("TCP_Cube"), "{}", made.text);
+    // Background renders and asset imports need a disk shared with Blender.
+    let remote_render = remote.call("render", json!({"action": "start"}));
+    assert!(
+        remote_render.error && remote_render.text.contains("share a disk"),
+        "{}",
+        remote_render.text
+    );
     let listed = remote.ok("session", json!({"action": "list"}));
     assert!(
         listed.text.contains(&format!("pid {pid}")) && listed.text.contains("remote tcp"),
@@ -3218,4 +3244,116 @@ fn tcp_remote_bridge_and_deterministic_scatter() {
     assert!(after.text.contains("TCP_Cube"), "{}", after.text);
     host.ok("session", json!({"action": "close"}));
     assert!(!instance_file(pid).exists());
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn qa_regressions_read_only_exec_slots_parent_animation_and_shared_meshes() {
+    let mut mcp = Mcp::start();
+    let launched = mcp.ok("session", json!({"action": "launch", "headless": true}));
+    let pid = launched.data["pid"].as_u64().expect("pid").to_string();
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "QA_A"}),
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "QA_B", "location": [4, 0, 0]}),
+    );
+
+    // exec's own read_only flag does not make it harmless: a read-only server refuses it.
+    let mut read_only = Mcp::start_with(&["--read-only", "--pid", &pid]);
+    for flag in [true, false] {
+        let denied = read_only.call(
+            "exec",
+            json!({"code": "D.objects.remove(D.objects['QA_B'])", "read_only": flag}),
+        );
+        assert!(
+            denied.error && denied.text.contains("read-only"),
+            "{flag}: {}",
+            denied.text
+        );
+    }
+    let still = mcp.ok(
+        "exec",
+        json!({"code": "'QA_B' in D.objects", "read_only": true}),
+    );
+    assert!(still.text.contains("True"), "{}", still.text);
+    drop(read_only);
+
+    // Parenting without a parent is an error, not a silent unparent.
+    mcp.ok(
+        "object",
+        json!({"action": "parent", "objects": ["QA_B"], "parent": "QA_A"}),
+    );
+    let forgotten = mcp.call("object", json!({"action": "parent", "objects": ["QA_B"]}));
+    assert!(
+        forgotten.error && forgotten.text.contains("parent needs parent"),
+        "{}",
+        forgotten.text
+    );
+    let still_parented = mcp.ok(
+        "exec",
+        json!({"code": "D.objects['QA_B'].parent.name", "read_only": true}),
+    );
+    assert!(
+        still_parented.text.contains("QA_A"),
+        "{}",
+        still_parented.text
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "parent", "objects": ["QA_B"], "parent": ""}),
+    );
+
+    // A huge material slot index is refused instead of looping.
+    mcp.ok(
+        "material",
+        json!({"action": "set", "name": "QA_M", "objects": ["QA_A"]}),
+    );
+    let slot = mcp.call(
+        "material",
+        json!({"action": "assign", "name": "QA_M", "objects": ["QA_A"], "slot": 40000}),
+    );
+    assert!(
+        slot.error && slot.text.contains("out of range"),
+        "{}",
+        slot.text
+    );
+
+    // Clearing animation also removes keys on the object's data.
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "light", "name": "QA_Sun"}),
+    );
+    mcp.ok(
+        "exec",
+        json!({"code": "L = D.objects['QA_Sun'].data
+L.energy = 5
+L.keyframe_insert('energy', frame=1)
+L.animation_data is not None"}),
+    );
+    mcp.ok(
+        "animate",
+        json!({"action": "clear", "target": "object:QA_Sun"}),
+    );
+    let cleared = mcp.ok(
+        "exec",
+        json!({"code": "D.objects['QA_Sun'].data.animation_data is None or D.objects['QA_Sun'].data.animation_data.action is None", "read_only": true}),
+    );
+    assert!(cleared.text.contains("True"), "{}", cleared.text);
+
+    // Objects sharing one mesh are edited once.
+    mcp.ok(
+        "exec",
+        json!({"code": "o = D.objects['QA_A'].copy()
+o.name = 'QA_Linked'
+C.collection.objects.link(o)
+o.data.name"}),
+    );
+    let uv = mcp.ok(
+        "uv",
+        json!({"objects": ["QA_A", "QA_Linked"], "method": "transform", "scale": [2, 2]}),
+    );
+    assert!(uv.text.contains("shares mesh"), "{}", uv.text);
 }

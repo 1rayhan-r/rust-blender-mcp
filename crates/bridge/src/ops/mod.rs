@@ -30,6 +30,22 @@ use crate::{ctx, prof, runtime, snapshot};
 use bmcp_proto::{AnimateAction, NodesAction, Op, Reply};
 use pyo3::prelude::*;
 
+/// Turns a panic in an operation into an ordinary failure, so the caller still
+/// rolls back and does its bookkeeping instead of unwinding past it.
+pub fn contain_panics(f: impl FnOnce() -> OpResult) -> OpResult {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|panic| {
+        let msg = panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_else(|| "unknown panic".into());
+        Err(OpErr::Fail(bmcp_proto::Failure::new(
+            bmcp_proto::FailKind::Internal,
+            format!("bridge bug: {msg}"),
+        )))
+    })
+}
+
 /// Runs a scene-changing operation as one undo step, rolls it back if it
 /// fails, and appends what changed to the reply.
 pub fn transaction(py: Python<'_>, label: &str, f: impl FnOnce() -> OpResult) -> OpResult {
@@ -38,7 +54,7 @@ pub fn transaction(py: Python<'_>, label: &str, f: impl FnOnce() -> OpResult) ->
     let ov = ctx::enter(py)?;
     ctx::ensure_baseline(py);
     prof::mark("context");
-    let result = f();
+    let result = contain_panics(f);
     prof::mark("op");
     let outcome = match result {
         Ok(reply) => {

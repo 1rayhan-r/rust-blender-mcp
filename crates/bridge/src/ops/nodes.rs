@@ -73,8 +73,10 @@ pub fn resolve<'py>(
         Ok(c.call_method1("new", (name,))?)
     };
     let need_tree = |owner: &Obj<'py>, label: String| -> Result<(Obj<'py>, String), OpErr> {
-        // Older data may still have node use switched off.
-        let _ = owner.setattr("use_nodes", true);
+        // Older data may still have node use switched off; only an edit turns it on.
+        if create {
+            let _ = owner.setattr("use_nodes", true);
+        }
         match owner.opt("node_tree")? {
             Some(tree) => Ok((tree, label)),
             None => Err(invalid(format!("{label} has no node tree"))),

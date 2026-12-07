@@ -15,6 +15,8 @@ pub use args::*;
 pub const PROTO_VERSION: u32 = 1;
 /// Upper bound for one frame (512 MiB): large enough for bulk mesh data.
 pub const MAX_FRAME: usize = 512 << 20;
+/// Largest frame accepted before a peer has authenticated: a Hello is tiny.
+pub const HELLO_MAX_FRAME: usize = 64 << 10;
 pub const APP_DIR: &str = "rust-blender-mcp";
 /// Features this bridge offers beyond the base protocol, announced in the
 /// handshake and the instance file so a server can tell what an older bridge
@@ -214,14 +216,26 @@ pub fn write_frame<W: Write, T: Serialize>(w: &mut W, msg: &T) -> Result<(), Pro
 }
 
 pub fn read_frame<R: Read, T: DeserializeOwned>(r: &mut R) -> Result<T, ProtoError> {
+    read_frame_limited(r, MAX_FRAME)
+}
+
+/// Like read_frame with a smaller size cap. The buffer grows as bytes arrive,
+/// so a peer that announces a huge frame and sends nothing costs no memory.
+pub fn read_frame_limited<R: Read, T: DeserializeOwned>(
+    r: &mut R,
+    max: usize,
+) -> Result<T, ProtoError> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
     let len = u32::from_le_bytes(len) as usize;
-    if len > MAX_FRAME {
+    if len > max.min(MAX_FRAME) {
         return Err(ProtoError::TooLarge(len));
     }
-    let mut body = vec![0u8; len];
-    r.read_exact(&mut body)?;
+    let mut body = Vec::with_capacity(len.min(16 << 20));
+    let got = r.by_ref().take(len as u64).read_to_end(&mut body)?;
+    if got != len {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+    }
     decode(&body)
 }
 
@@ -385,5 +399,30 @@ mod tests {
             (scatter.linked, scatter.count, scatter.seed),
             (None, None, None)
         );
+    }
+
+    #[test]
+    fn limited_reader_caps_size_and_survives_lying_headers() {
+        let hello = Hello {
+            proto: PROTO_VERSION,
+            token: "t".into(),
+            client: "test".into(),
+            policy: ExecPolicy::default(),
+            read_only: false,
+        };
+        let buf = encode(&hello).unwrap();
+        let ok: Hello = read_frame_limited(&mut &buf[..], HELLO_MAX_FRAME).unwrap();
+        assert_eq!(ok.token, "t");
+        // A header announcing more than the cap is refused before any read.
+        let big = (HELLO_MAX_FRAME as u32 + 1).to_le_bytes();
+        assert!(matches!(
+            read_frame_limited::<_, Hello>(&mut &big[..], HELLO_MAX_FRAME),
+            Err(ProtoError::TooLarge(_))
+        ));
+        // A header announcing a frame that never arrives is an error, not a hang
+        // or a giant allocation.
+        let mut liar = (MAX_FRAME as u32).to_le_bytes().to_vec();
+        liar.extend_from_slice(b"abc");
+        assert!(read_frame::<_, Hello>(&mut &liar[..]).is_err());
     }
 }

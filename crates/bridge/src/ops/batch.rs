@@ -258,7 +258,7 @@ fn atomic(
             break;
         }
         ran_change |= p.op.mutates();
-        match run_nested(py, job, &p.op) {
+        match super::contain_panics(|| run_nested(py, job, &p.op)) {
             Ok(reply) => results.push(p, Ok(reply)),
             Err(e) => {
                 failed = Some((p, e.into_failure(py)));

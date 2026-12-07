@@ -3,7 +3,7 @@
 use crate::error::{OpErr, OpResult, describe, invalid};
 use crate::ops::io::call_op;
 use crate::ops::scene::mesh_counts;
-use crate::ops::util::{object_mode, select_only, update};
+use crate::ops::util::{object_mode, real_users, select_only, update};
 use crate::px::{Obj, Px, bpy, json_to_py, py_to_json};
 use crate::rna::assign;
 use crate::{kwargs, lookup};
@@ -371,12 +371,12 @@ fn title(kind: &str) -> String {
 /// Applies one modifier through the operator, which needs the object active.
 pub fn apply_one(py: Python<'_>, o: &Obj<'_>, name: &str) -> Result<(), OpErr> {
     if let Some(d) = o.opt("data")?
-        && d.i("users")? > 1
+        && real_users(&d)? > 1
     {
         return Err(invalid(format!(
             "'{}' shares its data with {} other object(s); a modifier cannot be applied to shared data",
             o.string("name")?,
-            d.i("users")? - 1
+            real_users(&d)? - 1
         )));
     }
     let sel = select_only(py, std::slice::from_ref(o))?;

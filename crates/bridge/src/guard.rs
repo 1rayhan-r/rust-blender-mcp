@@ -15,6 +15,7 @@ use std::sync::OnceLock;
 struct Real {
     import: Py<PyAny>,
     os_stub: Py<PyAny>,
+    path_stub: Py<PyAny>,
 }
 
 static REAL: OnceLock<Real> = OnceLock::new();
@@ -23,17 +24,29 @@ fn real(py: Python<'_>) -> PyResult<&'static Real> {
     if let Some(r) = REAL.get() {
         return Ok(r);
     }
-    let stub = py.import("types")?.getattr("ModuleType")?.call1(("os",))?;
+    let module_type = py.import("types")?.getattr("ModuleType")?;
+    let stub = module_type.call1(("os",))?;
+    let path_stub = module_type.call1(("os.path",))?;
     let os = py.import("os")?;
+    let path = os.getattr("path")?;
+    // Only string handling: no environment lookup and no disk probing.
     for attr in [
-        "path", "sep", "altsep", "pathsep", "linesep", "curdir", "pardir", "extsep",
+        "join", "basename", "dirname", "split", "splitext", "normpath", "isabs", "sep", "altsep",
+        "pathsep", "curdir", "pardir", "extsep",
+    ] {
+        path_stub.setattr(attr, path.getattr(attr)?)?;
+    }
+    for attr in [
+        "sep", "altsep", "pathsep", "linesep", "curdir", "pardir", "extsep",
     ] {
         stub.setattr(attr, os.getattr(attr)?)?;
     }
+    stub.setattr("path", &path_stub)?;
     let import = py.import("builtins")?.getattr("__import__")?;
     Ok(REAL.get_or_init(|| Real {
         import: import.unbind(),
         os_stub: stub.unbind(),
+        path_stub: path_stub.unbind(),
     }))
 }
 
@@ -144,6 +157,18 @@ const DENY_ATTRS: &[&str] = &[
     "package_install_files",
     "repo_add",
     "tofile",
+    "fromfile",
+    "loadtxt",
+    "genfromtxt",
+    "open_memmap",
+    "ctypeslib",
+    "attrgetter",
+    "methodcaller",
+    "execute_preset",
+    "save_as_mainfile",
+    "save_mainfile",
+    "expandvars",
+    "expanduser",
     "savetxt",
     "savez",
     "savez_compressed",
@@ -238,6 +263,17 @@ pub fn check(py: Python<'_>, tree: &Obj<'_>) -> PyResult<Result<(), String>> {
                     None
                 }
             }
+            "MatchClass" => {
+                // `case object(_os=o)` reads attributes by name, outside Attribute nodes.
+                let mut bad = None;
+                for attr in node.g("kwd_attrs")?.each()? {
+                    let attr: String = attr.extract()?;
+                    if attr_denied(&attr) || attr.starts_with('_') {
+                        bad = Some(format!("access to '.{attr}' is not allowed"));
+                    }
+                }
+                bad
+            }
             "Name" => {
                 let id = node.string("id")?;
                 DENY_NAMES
@@ -288,6 +324,9 @@ fn guarded_import<'py>(
     if name == "os" || (name == "os.path" && !wants_names) {
         // A stand-in exposing only os.path.
         return Ok(real.os_stub.bind(py).clone());
+    }
+    if name == "os.path" {
+        return Ok(real.path_stub.bind(py).clone());
     }
     if let Some(list) = &fromlist
         && let Ok(iter) = list.try_iter()

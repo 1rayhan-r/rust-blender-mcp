@@ -188,13 +188,32 @@ pub fn assign_material(o: &Obj<'_>, material: &Obj<'_>, slot: Option<usize>) -> 
             mats.call_method1("append", (material,))?;
         }
         Some(i) => {
+            // Blender holds at most 32767 slots per object.
+            if i >= 32_767 {
+                return Err(invalid(format!("slot {i} is out of range (0 to 32766)")));
+            }
             while mats.len()? <= i {
+                let before = mats.len()?;
                 mats.call_method1("append", (o.py().None(),))?;
+                if mats.len()? == before {
+                    return Err(invalid(format!(
+                        "'{name}' cannot hold {} material slots",
+                        i + 1
+                    )));
+                }
             }
             mats.set_item(i, material)?;
         }
     }
     Ok(())
+}
+
+/// Users of a datablock that are real objects or materials: a fake user only
+/// keeps the data alive and does not make it shared.
+pub fn real_users(data: &Obj<'_>) -> PyResult<i64> {
+    let users = data.i("users")?;
+    let fake = data.b("use_fake_user").unwrap_or(false);
+    Ok(users - i64::from(fake))
 }
 
 pub fn rad(v: f64) -> f64 {

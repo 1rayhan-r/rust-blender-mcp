@@ -281,6 +281,13 @@ fn clear(py: Python<'_>, a: &AnimateArgs) -> OpResult {
                     describe(py, &e)
                 ))
             })?;
+            // Keys on an object's data (light energy, camera lens, shape keys)
+            // live on the data block, not on the object.
+            if let Some(data) = target.opt("data")?
+                && data.hasattr("animation_data_clear")?
+            {
+                data.call_method0("animation_data_clear")?;
+            }
             Ok(Reply::text(format!(
                 "Removed all animation from {}.",
                 fmt_value(&target)
