@@ -166,10 +166,14 @@ fn instance_json(
 
 impl BlenderServer {
     pub fn new(sessions: Arc<Sessions>) -> Self {
+        let mut tool_router = Self::tool_router();
+        for route in tool_router.map.values_mut() {
+            crate::schema::compact_tool(&mut route.attr);
+        }
         Self {
             sessions,
             jobs: RenderJobs::new(),
-            tool_router: Self::tool_router(),
+            tool_router,
         }
     }
 
