@@ -2,6 +2,7 @@ mod assets;
 mod client;
 mod images;
 mod jobs;
+mod review;
 mod schema;
 mod sessions;
 mod setup;

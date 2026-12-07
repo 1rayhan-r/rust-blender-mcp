@@ -11,7 +11,7 @@ use bmcp_proto::{AnimateAction, AnimateArgs, Reply};
 use pyo3::prelude::*;
 
 /// Every F-curve that animates this datablock, with the collection holding it.
-fn channels<'py>(id: &Obj<'py>) -> PyResult<Vec<(Obj<'py>, Obj<'py>)>> {
+pub(crate) fn channels<'py>(id: &Obj<'py>) -> PyResult<Vec<(Obj<'py>, Obj<'py>)>> {
     let mut out = Vec::new();
     let Ok(ad) = id.getattr("animation_data") else {
         return Ok(out);
@@ -343,5 +343,6 @@ pub fn run(py: Python<'_>, a: &AnimateArgs) -> OpResult {
         AnimateAction::Key => key(py, a),
         AnimateAction::Clear => clear(py, a),
         AnimateAction::Range => range(py, a),
+        AnimateAction::CameraPath => crate::ops::camera_path::run(py, a),
     }
 }

@@ -3655,3 +3655,506 @@ fn render_settings_and_configure_read_validate_apply_and_roll_back() {
         refused.text
     );
 }
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn review_sheets_overlay_and_camera_paths() {
+    fn revision(mcp: &mut Mcp) -> u64 {
+        let info = mcp.ok("file", json!({}));
+        info.data["revision"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("no revision in {}", info.data))
+    }
+    fn png(path: &std::path::Path, w: u32, h: u32, rgb: [u8; 3]) {
+        image::RgbImage::from_pixel(w, h, image::Rgb(rgb))
+            .save(path)
+            .unwrap();
+    }
+    // What look must leave exactly as it found it.
+    let state = json!({"read_only": true, "code": "\
+(C.scene.camera.name, len(D.objects), len(D.cameras), len(D.images), C.scene.frame_current, \
+C.scene.render.resolution_x, C.scene.view_settings.view_transform, \
+tuple(round(v, 5) for v in C.scene.camera.matrix_world.translation), C.scene.camera.data.lens)"});
+
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    let tmp = std::env::temp_dir().join(format!("bmcp_e2e_review_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Three saved viewpoints, with different lenses and aspect ratios.
+    mcp.ok(
+        "stage",
+        json!({"camera": "front", "lens": 35, "targets": ["Cube"]}),
+    );
+    mcp.ok(
+        "stage",
+        json!({"viewpoint_action": "save", "viewpoint": "A_Front"}),
+    );
+    mcp.ok(
+        "stage",
+        json!({"camera": "iso", "lens": 50, "targets": ["Cube"], "resolution": [800, 800]}),
+    );
+    mcp.ok(
+        "stage",
+        json!({"viewpoint_action": "save", "viewpoint": "B_Iso"}),
+    );
+    mcp.ok(
+        "stage",
+        json!({"camera": "right", "lens": 85, "shift": [0.1, 0.0], "targets": ["Cube"], "resolution": [1280, 720]}),
+    );
+    mcp.ok(
+        "stage",
+        json!({"viewpoint_action": "save", "viewpoint": "C_Right"}),
+    );
+    let before_state = mcp.ok("exec", state.clone()).text;
+    let rev = revision(&mut mcp);
+
+    // One sheet with the three viewpoints, at one revision.
+    let sheet = mcp.ok("look", json!({"view": "viewpoints", "size": 256}));
+    assert_eq!(sheet.images, 1, "{}", sheet.text);
+    let views = sheet.data["views"].as_array().unwrap();
+    let labels: Vec<&str> = views.iter().filter_map(|v| v["label"].as_str()).collect();
+    assert_eq!(labels, ["A_Front", "B_Iso", "C_Right"], "{}", sheet.text);
+    let lenses: Vec<f64> = views
+        .iter()
+        .map(|v| v["camera"]["lens"].as_f64().unwrap())
+        .collect();
+    assert_eq!(lenses, [35.0, 50.0, 85.0]);
+    assert_eq!(views[2]["camera"]["shift"], json!([0.1, 0.0]));
+    assert_eq!(views[1]["resolution"], json!([800, 800]));
+    assert_eq!(
+        views[0]["camera"]["matrix_world"].as_array().unwrap().len(),
+        4
+    );
+    assert_eq!(views[0]["camera"]["name"], "Stage_Camera");
+    assert_eq!(
+        sheet.data["revision"], rev,
+        "look leaves the revision alone"
+    );
+    assert_eq!(revision(&mut mcp), rev);
+    assert_eq!(mcp.ok("exec", state.clone()).text, before_state);
+    let one = mcp.ok(
+        "look",
+        json!({"view": "viewpoints", "targets": ["B_Iso"], "size": 128, "labels": true}),
+    );
+    assert_eq!(one.data["views"].as_array().unwrap().len(), 1);
+    let missing = mcp.call("look", json!({"view": "viewpoints", "targets": ["Nope"]}));
+    assert!(
+        missing.error && missing.text.contains("A_Front"),
+        "{}",
+        missing.text
+    );
+
+    // Every camera on a sheet; the scene camera comes back.
+    let cams = mcp.ok("look", json!({"view": "cameras", "size": 128}));
+    let names: Vec<&str> = cams.data["views"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["label"].as_str())
+        .collect();
+    assert_eq!(names, ["Camera", "Stage_Camera"], "{}", cams.text);
+    assert_eq!(mcp.ok("exec", state.clone()).text, before_state);
+    let cam = mcp.ok("look", json!({"view": "camera", "size": 128}));
+    assert_eq!(cam.data["camera"]["name"], "Stage_Camera");
+    assert_eq!(cam.data["camera"]["lens"], 85.0);
+    assert_eq!(cam.data["camera"]["shift"], json!([0.1, 0.0]));
+
+    // A free pose touches no camera.
+    let pose = mcp.ok(
+        "look",
+        json!({"pose": {"eye": [6, -6, 4], "target": [0, 0, 0]}, "size": 128, "labels": true}),
+    );
+    assert_eq!(pose.images, 1, "{}", pose.text);
+    assert_eq!(pose.data["pose"]["lens"], 35.0);
+    let m = &pose.data["camera"]["matrix_world"];
+    assert_eq!(
+        [&m[0][3], &m[1][3], &m[2][3]],
+        [&json!(6.0), &json!(-6.0), &json!(4.0)]
+    );
+    assert!(
+        pose.data["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["object"] == "Cube" && l["in_view"] == true),
+        "{}",
+        pose.data
+    );
+    assert_eq!(mcp.ok("exec", state.clone()).text, before_state);
+    let same = mcp.call(
+        "look",
+        json!({"pose": {"eye": [1, 1, 1], "target": [1, 1, 1]}}),
+    );
+    assert!(
+        same.error && same.text.contains("different points"),
+        "{}",
+        same.text
+    );
+
+    // A plan cut through the cube at its middle.
+    let plan = mcp.ok(
+        "look",
+        json!({"section": {"point": [0, 0, 0], "normal": [0, 0, 1]}, "targets": ["Cube"], "size": 128}),
+    );
+    assert_eq!(plan.data["camera"]["type"], "ORTHO", "{}", plan.text);
+    assert!((plan.data["section"]["width"].as_f64().unwrap() - 2.0).abs() < 1e-3);
+    assert!((plan.data["section"]["depth"].as_f64().unwrap() - 1.0).abs() < 1e-3);
+    let empty = mcp.call(
+        "look",
+        json!({"section": {"point": [0, 0, -5], "normal": [0, 0, 1]}, "targets": ["Cube"]}),
+    );
+    assert!(
+        empty.error && empty.text.contains("flip the normal"),
+        "{}",
+        empty.text
+    );
+    assert_eq!(mcp.ok("exec", state.clone()).text, before_state);
+
+    // The camera view over a generated photo: same aspect, then a square one.
+    let photo = tmp.join("photo.png");
+    png(&photo, 320, 180, [30, 160, 40]);
+    let over = mcp.ok(
+        "look",
+        json!({"view": "camera", "overlay": photo, "overlay_opacity": 0.4, "size": 256}),
+    );
+    assert_eq!(over.images, 1, "{}", over.text);
+    assert_eq!(
+        over.data["overlay"]["aspect_mismatch"], false,
+        "{}",
+        over.text
+    );
+    assert_eq!(over.data["overlay"]["photo_size"], json!([320, 180]));
+    assert!(over.text.contains("40% over the photo"), "{}", over.text);
+    let square = tmp.join("square.png");
+    png(&square, 100, 100, [200, 200, 200]);
+    let edges = mcp.ok(
+        "look",
+        json!({"view": "camera", "overlay": square, "overlay_mode": "edges", "size": 256}),
+    );
+    assert_eq!(edges.data["overlay"]["aspect_mismatch"], true);
+    assert!(edges.text.contains("WARNING"), "{}", edges.text);
+    let not_here = mcp.call("look", json!({"view": "angles", "overlay": photo}));
+    assert!(not_here.error && not_here.text.contains("view=camera or pose"));
+    assert_eq!(mcp.ok("exec", state.clone()).text, before_state);
+
+    // Statistics of a black image.
+    let black = tmp.join("black.png");
+    png(&black, 64, 48, [0, 0, 0]);
+    let stats = mcp.ok(
+        "look",
+        json!({"view": "image", "targets": [black], "stats": true}),
+    );
+    let s = &stats.data["stats"][0];
+    assert_eq!(s["near_black_pct"], 100.0, "{}", stats.text);
+    assert_eq!(s["clipped_pct"], 0.0);
+    assert_eq!(s["mean_luminance"], 0.0);
+    assert_eq!(s["histogram_pct"].as_array().unwrap().len(), 16);
+    assert_eq!(s["histogram_pct"][0], 100.0);
+    assert_eq!(s["size"], json!([64, 48]));
+    assert!(stats.text.contains("very dark"), "{}", stats.text);
+    let bad = mcp.call("look", json!({"view": "camera", "stats": true}));
+    assert!(bad.error && bad.text.contains("view=image"), "{}", bad.text);
+
+    // A 48-frame orbit around the cube on its own camera.
+    let orbit = mcp.ok(
+        "animate",
+        json!({"action": "camera_path", "mode": "orbit", "targets": ["Cube"], "frames": 48}),
+    );
+    assert_eq!(orbit.data["camera"], "PathCamera", "{}", orbit.text);
+    assert_eq!(orbit.data["created"], true);
+    assert_eq!(orbit.data["keys"], 48);
+    assert_eq!(orbit.data["loops"], true);
+    assert_eq!(orbit.data["previous_camera"], "Stage_Camera");
+    assert!(orbit.data["revision"].as_u64().unwrap() > rev);
+    let timing = mcp.ok(
+        "exec",
+        json!({"read_only": true, "code": "(C.scene.frame_start, C.scene.frame_end, C.scene.camera.name)"}),
+    );
+    assert!(
+        timing.text.contains("(1, 48, 'PathCamera')"),
+        "{}",
+        timing.text
+    );
+    let keys = mcp.ok("animate", json!({"target": "object:PathCamera"}));
+    assert!(
+        keys.text.contains("location[0]: 48 key(s)")
+            && keys.text.contains("rotation_euler[2]: 48 key(s)"),
+        "{}",
+        keys.text
+    );
+    let frames = mcp.ok(
+        "look",
+        json!({"view": "frames", "frames": [1, 13], "size": 128}),
+    );
+    let f = frames.data["frames"].as_array().unwrap();
+    assert_eq!(f.len(), 2, "{}", frames.text);
+    assert_eq!(f[0]["camera"]["name"], "PathCamera");
+    assert_ne!(
+        f[0]["camera"]["matrix_world"],
+        f[1]["camera"]["matrix_world"]
+    );
+    // Again: the path is replaced, not added to.
+    let again = mcp.ok(
+        "animate",
+        json!({"action": "camera_path", "targets": ["Cube"], "frames": 24, "degrees": 90, "radius": 5, "height": 2}),
+    );
+    assert_eq!(again.data["created"], false);
+    assert_eq!(again.data["ease"], "ease_in_out");
+    assert!(again.text.contains("Replaced"), "{}", again.text);
+    let keys = mcp.ok("animate", json!({"target": "object:PathCamera"}));
+    assert!(
+        keys.text.contains("location[0]: 24 key(s)"),
+        "{}",
+        keys.text
+    );
+    let wrong = mcp.call(
+        "animate",
+        json!({"action": "camera_path", "mode": "orbit", "curve": "X"}),
+    );
+    assert!(
+        wrong.error && wrong.text.contains("mode=curve"),
+        "{}",
+        wrong.text
+    );
+
+    // Through the saved viewpoints, keying lens too.
+    let fly = mcp.ok(
+        "animate",
+        json!({"action": "camera_path", "mode": "viewpoints", "key_frames": [1, 30, 60]}),
+    );
+    assert_eq!(
+        fly.data["viewpoints"],
+        json!(["A_Front", "B_Iso", "C_Right"]),
+        "{}",
+        fly.text
+    );
+    assert_eq!(fly.data["frame_end"], 60);
+    let lens = mcp.ok(
+        "exec",
+        json!({"read_only": true, "code": "cam = D.objects['PathCamera']\n\
+[ (C.scene.frame_set(f), round(cam.data.lens, 3), round(cam.data.shift_x, 3))[1:] for f in (1, 30, 60) ]"}),
+    );
+    assert!(
+        lens.text
+            .contains("[(35.0, 0.0), (50.0, 0.0), (85.0, 0.1)]"),
+        "{}",
+        lens.text
+    );
+
+    // Curves with several splines, their lengths, a profile and a rebuild.
+    let path = mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "curve", "name": "QA_Path", "location": [0, 0, 0],
+        "options": {"splines": [
+            {"points": [[0, 0, 0], [3, 0, 0], [3, 4, 0]]},
+            {"points": [[0, 0, 1], [2, 0, 1]], "type": "BEZIER",
+             "handles_left": [[-0.5, 0, 1], [1.5, 0, 1]],
+             "handles_right": [[0.5, 0, 1], [2.5, 0, 1]], "radius": [1, 0.5], "tilt": 30}
+        ]}}),
+    );
+    let splines = path.data["splines"].as_array().unwrap();
+    assert_eq!(splines.len(), 2, "{}", path.text);
+    assert!((splines[0]["length"].as_f64().unwrap() - 7.0).abs() < 1e-4);
+    assert!((splines[1]["length"].as_f64().unwrap() - 2.0).abs() < 1e-3);
+    assert!((path.data["total_length"].as_f64().unwrap() - 9.0).abs() < 1e-3);
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "curve", "name": "QA_Profile",
+               "options": {"points": [[-0.05, 0, 0], [0.05, 0, 0], [0.05, 0.1, 0], [-0.05, 0.1, 0]],
+                           "closed": true}}),
+    );
+    let rail = mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "curve", "name": "QA_Rail",
+               "options": {"points": [[0, -2, 0], [4, -2, 0]], "profile": "QA_Profile"}}),
+    );
+    assert!(rail.text.contains("Profile: 'QA_Profile'"), "{}", rail.text);
+    let rail_mode = mcp.ok(
+        "exec",
+        json!({"read_only": true, "code": "c = D.objects['QA_Rail'].data\n(c.bevel_mode, c.bevel_object.name)"}),
+    );
+    assert!(
+        rail_mode.text.contains("('OBJECT', 'QA_Profile')"),
+        "{}",
+        rail_mode.text
+    );
+    let bad_profile = mcp.call(
+        "object",
+        json!({"action": "create", "kind": "curve", "name": "QA_Bad",
+               "options": {"points": [[0, 0, 0], [1, 0, 0]], "profile": "Cube"}}),
+    );
+    assert!(
+        bad_profile.error && bad_profile.text.contains("QA_Profile"),
+        "{}",
+        bad_profile.text
+    );
+    let rebuilt = mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "curve", "name": "QA_Path",
+               "options": {"replace": true, "splines": [{"points": [[0, 0, 0], [0, 10, 0]]}]}}),
+    );
+    assert_eq!(rebuilt.data["replaced"], true, "{}", rebuilt.text);
+    assert_eq!(rebuilt.data["object"], "QA_Path");
+    assert!((rebuilt.data["total_length"].as_f64().unwrap() - 10.0).abs() < 1e-4);
+    let handles = mcp.call(
+        "object",
+        json!({"action": "create", "kind": "curve",
+               "options": {"splines": [{"points": [[0, 0, 0], [1, 0, 0]], "type": "BEZIER",
+                                        "handles_left": [[0, 0, 0]]}]}}),
+    );
+    assert!(
+        handles.error && handles.text.contains("one per point"),
+        "{}",
+        handles.text
+    );
+
+    // Along the curve with Follow Path and Track To.
+    let along = mcp.ok(
+        "animate",
+        json!({"action": "camera_path", "mode": "curve", "curve": "QA_Path", "targets": ["Cube"],
+               "frames": 30}),
+    );
+    assert_eq!(along.data["curve_length"], 10.0, "{}", along.text);
+    let rig = mcp.ok(
+        "exec",
+        json!({"read_only": true, "code": "cam = D.objects['PathCamera']\n\
+([c.type for c in cam.constraints], cam.constraints['PathTrack'].target.name, C.scene.frame_end)"}),
+    );
+    assert!(
+        rig.text
+            .contains("(['FOLLOW_PATH', 'TRACK_TO'], 'PathCamera_Target', 30)"),
+        "{}",
+        rig.text
+    );
+    let keys = mcp.ok("animate", json!({"target": "object:PathCamera"}));
+    assert!(keys.text.contains("offset_factor"), "{}", keys.text);
+    assert!(!keys.text.contains("location"), "{}", keys.text);
+
+    // A checkpoint, one object moved, and the diff names exactly that one.
+    let checkpoint = tmp.join("checkpoint.blend");
+    mcp.ok("file", json!({"action": "save_copy", "path": checkpoint}));
+    let clean = mcp.ok("file", json!({"action": "diff", "path": checkpoint}));
+    assert_eq!(clean.data["modified"], json!([]), "{}", clean.text);
+    assert_eq!(clean.data["added"], json!([]));
+    mcp.ok(
+        "object",
+        json!({"action": "transform", "objects": ["Cube"], "location": [1.5, 0, 0], "relative": true}),
+    );
+    let rev = revision(&mut mcp);
+    let diff = mcp.ok("file", json!({"action": "diff", "path": checkpoint}));
+    let modified = diff.data["modified"].as_array().unwrap();
+    assert_eq!(modified.len(), 1, "{}", diff.text);
+    assert_eq!(modified[0]["object"], "Cube");
+    assert_eq!(modified[0]["changed"], json!(["transform"]));
+    assert!(diff.text.contains("moved by (1.5, 0, 0)"), "{}", diff.text);
+    assert_eq!(diff.data["added"], json!([]));
+    assert_eq!(diff.data["removed"], json!([]));
+    assert!(diff.data["unchanged"].as_u64().unwrap() >= 5);
+    assert_eq!(revision(&mut mcp), rev, "diff only reads");
+    mcp.ok(
+        "object",
+        json!({"action": "delete", "objects": ["QA_Rail"]}),
+    );
+    let gone = mcp.ok("file", json!({"action": "diff", "path": checkpoint}));
+    assert_eq!(gone.data["removed"], json!(["QA_Rail"]), "{}", gone.text);
+    let no_file = mcp.call(
+        "file",
+        json!({"action": "diff", "path": tmp.join("none.blend")}),
+    );
+    assert!(
+        no_file.error && no_file.text.contains("not found"),
+        "{}",
+        no_file.text
+    );
+
+    // Degenerate or extreme values for the new fields: refused cleanly, never
+    // a bridge bug, and the scene keeps answering at the same revision.
+    let not_blend = tmp.join("notes.txt");
+    std::fs::write(&not_blend, "not a blend file").unwrap();
+    let rev = revision(&mut mcp);
+    let hostile = [
+        ("look", json!({"view": "pose"})),
+        ("look", json!({"view": "section"})),
+        (
+            "look",
+            json!({"section": {"point": [0, 0, 0], "normal": [0, 0, 0]}}),
+        ),
+        (
+            "look",
+            json!({"pose": {"eye": [0, 0, 1e308], "target": [0, 0, 0]}}),
+        ),
+        (
+            "look",
+            json!({"pose": {"eye": [5, 5, 5], "target": [0, 0, 0], "lens": -5}}),
+        ),
+        ("look", json!({"view": "camera", "overlay": not_blend})),
+        ("look", json!({"view": "camera", "overlay": ""})),
+        (
+            "look",
+            json!({"view": "image", "images": [not_blend], "stats": true}),
+        ),
+        ("animate", json!({"action": "camera_path", "frames": 0})),
+        (
+            "animate",
+            json!({"action": "camera_path", "frames": 4294967296u64}),
+        ),
+        ("animate", json!({"action": "camera_path", "radius": -1})),
+        (
+            "animate",
+            json!({"action": "camera_path", "degrees": 1e308}),
+        ),
+        (
+            "animate",
+            json!({"action": "camera_path", "targets": ["Nope*"]}),
+        ),
+        (
+            "animate",
+            json!({"action": "camera_path", "mode": "viewpoints", "viewpoints": ["A_Front"], "key_frames": [1, 2, 3]}),
+        ),
+        (
+            "animate",
+            json!({"action": "camera_path", "mode": "curve", "curve": "Cube"}),
+        ),
+        (
+            "object",
+            json!({"action": "create", "kind": "curve", "name": "QA_Hostile", "options": {"splines": []}}),
+        ),
+        (
+            "object",
+            json!({"action": "create", "kind": "curve", "name": "QA_Hostile", "options": {"splines": [{"type": "NURBS", "points": [[0, 0, 0]]}]}}),
+        ),
+        (
+            "object",
+            json!({"action": "create", "kind": "curve", "name": "QA_Hostile", "options": {"splines": [{"type": "SPIRAL", "points": [[0, 0, 0], [1, 0, 0]]}]}}),
+        ),
+        (
+            "object",
+            json!({"action": "create", "kind": "curve", "name": "Cube", "options": {"replace": true, "splines": [{"points": [[0, 0, 0], [1, 0, 0]]}]}}),
+        ),
+        ("file", json!({"action": "diff"})),
+        ("file", json!({"action": "diff", "path": not_blend})),
+    ];
+    for (tool, args) in &hostile {
+        let reply = mcp.request("tools/call", json!({"name": tool, "arguments": args}));
+        let text = reply.to_string();
+        assert!(
+            reply.get("error").is_some() || reply["result"]["isError"] == true,
+            "{tool} {args} was accepted: {text}"
+        );
+        assert!(
+            !text.contains("bridge bug") && !text.contains("panicked"),
+            "{tool} {args}: {text}"
+        );
+    }
+    assert_eq!(
+        revision(&mut mcp),
+        rev,
+        "refused calls leave nothing behind"
+    );
+    let alive = mcp.ok("exec", json!({"code": "len(D.objects)", "read_only": true}));
+    assert!(!alive.text.is_empty());
+
+    mcp.ok("session", json!({"action": "close"}));
+    let _ = std::fs::remove_dir_all(&tmp);
+}

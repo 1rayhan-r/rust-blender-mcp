@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 
+pub mod camera;
+
 /// Raw arrays of one mesh in Blender's layout.
 #[derive(Default, Clone)]
 pub struct MeshData {

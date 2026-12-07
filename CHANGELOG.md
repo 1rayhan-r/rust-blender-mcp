@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- `look view=viewpoints` and `view=cameras` lay one labelled picture per saved viewpoint or camera on a single review sheet, without moving any camera or changing the scene revision. Every camera view (`camera`, `frames`, the sheets, `pose`, `section`) returns the camera's `matrix_world`, lens, shift, sensor and clipping.
+- `look pose={eye, target, lens}` is a free perspective view through a temporary camera; `look section={point, normal}` is an orthographic cut with the near clip on the plane, for plans and sections.
+- `look overlay=<image>` lays the camera or pose view over a photo, mixed (`overlay_mode=blend`) or as outlines (`edges`), and warns when the aspect ratios differ. `look view=image stats=true` returns mean luminance, % clipped, % near-black, a 16-bin histogram and a short verdict per image.
+- `animate action=camera_path` keys a camera path in one call and sets the frame range: `mode=orbit` (a turntable with automatic radius and height; a full linear orbit loops), `mode=viewpoints` (flies through saved viewpoints, keying pose, lens and shift) and `mode=curve` (Follow Path and Track To). It works on a dedicated `PathCamera` unless `camera` names another, and replaces the camera's earlier path.
+- `object create kind=curve` takes `options.splines` (several POLY, BEZIER or NURBS splines with handles, radius and tilt), `options.profile` (a bevel object or a round depth) and `options.replace` (rebuild an existing curve in place). The reply lists each spline's length.
+- `file action=diff path=<checkpoint>` reads the checkpoint in a separate background Blender and reports the objects added, removed and modified since then (transform, parent, data, geometry hash, materials, visibility, modifiers, collections). It changes nothing.
+
 ## 0.3.0
 
 ### Breaking
