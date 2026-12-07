@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0
+## 0.5.0
 
 ### Breaking
 
@@ -56,6 +56,10 @@
 - A panic inside a change now rolls it back like any other failure. The instance file that holds the token is private to the user on Unix. The bridge only runs blocking renders; `nodes get` no longer turns node use on.
 - Background renders: a checkpoint is deleted when the worker cannot start, output is always PNG, an animation reports its first frame, and a failed job no longer shows an older image. `preview_size=0` returns text only.
 - A material slot index out of range, a remesh on a scaled object, a bevel with absurd segments and an unusable bake output are refused or corrected before they hang Blender. Linked duplicates are edited once, `animate clear` removes data animation, and a fake user no longer makes data look shared.
+- Calls a client sends without waiting for the answers now reach Blender in the order they were sent, so a pipelined `create` then `transform` cannot swap.
+- macOS: the Blender version is read from each app bundle, so a numbered bundle no longer beats a newer `Blender.app`. Fixes #21.
+- `look` diagnostic shadings (`face_orientation`, `uv_checker`) render in colour on Blender 4.2 and 4.5 (Cycles instead of the EEVEE override that only exists from 5.0). Fixes #22.
+- `render start` writes exactly the file it was given instead of the neighbouring `shot.png`, and a frame range that ends before it starts is refused before any job exists. Fixes #25 and #26.
 - `export` and `mesh_edit` descriptions match what they do.
 
 ## 0.2.3

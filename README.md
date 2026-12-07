@@ -18,6 +18,7 @@
 
 - **21 typed tools** for modelling, materials, UVs, baking, animation, rendering and export, so the model rarely has to write Python. `batch` runs up to 200 of them in one round trip, all or nothing.
 - **Every change is a transaction**: one undo step, a diff of the scene in the reply, and a rollback if it fails.
+- **It renders**: any pass, several cameras or saved viewpoints into one folder, in the background with progress and cancel, and every output checked before it counts.
 - **It can see**: one image with labelled angles, the camera, the viewport, wireframe, clay, face orientation, material or UV diagnostics, a zoomed crop, a texture, or a difference between two images.
 - **Safe by default**: Python runs under a guarded policy, or not at all with `--exec off`.
 - Windows, Linux and macOS. Blender 4.2 or newer.
