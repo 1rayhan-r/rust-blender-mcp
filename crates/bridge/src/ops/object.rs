@@ -160,12 +160,22 @@ fn finish(py: Python<'_>, o: &Obj<'_>, a: &ObjectArgs, refs: Refs<'_>, detail: &
     } else {
         String::new()
     };
-    Ok(Reply::text(format!(
-        "Created {} '{}' at {}{size}{detail}.",
+    let light = light_readback(o)?;
+    let text = format!(
+        "Created {} '{}' at {}{size}{}{detail}.",
         o.string("type")?.to_lowercase(),
         o.string("name")?,
-        v3(&floats(&o.g("location")?).unwrap_or_default())
-    )))
+        v3(&floats(&o.g("location")?).unwrap_or_default()),
+        light.as_ref().map(|(t, _)| t.as_str()).unwrap_or_default()
+    );
+    Ok(match light {
+        Some((_, data)) => Reply {
+            text,
+            data: Some(json!({"object": o.string("name")?, "light": data})),
+            blobs: Vec::new(),
+        },
+        None => Reply::text(text),
+    })
 }
 
 /// Links an object made from data into the active collection (or the scene
@@ -365,6 +375,9 @@ fn create(py: Python<'_>, a: &ObjectArgs) -> OpResult {
     }
     let kind =
         kind.ok_or_else(|| invalid("create needs a kind (cube, sphere, camera, sun, ...)"))?;
+    if let Some(t) = a.temperature {
+        check_temperature(&kind, t)?;
+    }
     if kind == "curve" && a.options.contains_key("points") {
         return create_curve(py, a);
     }
@@ -462,7 +475,65 @@ fn create(py: Python<'_>, a: &ObjectArgs) -> OpResult {
         };
         assign(py, &target, k, v)?;
     }
+    if let Some(t) = a.temperature {
+        let light = o.g("data")?;
+        light.setattr("use_temperature", true)?;
+        light.setattr("temperature", t)?;
+    }
     finish(py, &o, a, refs, "")
+}
+
+const LIGHT_KINDS: &[&str] = &["light", "point", "sun", "spot", "area"];
+
+/// Refuses a temperature on anything but a light, or outside the range
+/// Blender's light temperature takes.
+fn check_temperature(kind: &str, kelvin: f64) -> Result<(), OpErr> {
+    if !LIGHT_KINDS.contains(&kind) {
+        return Err(invalid(format!(
+            "temperature is for lights; kind '{kind}' is not one ({})",
+            LIGHT_KINDS.join(", ")
+        )));
+    }
+    let (lo, hi) = bmcp_geom::KELVIN_RANGE;
+    if !(lo..=hi).contains(&kelvin) {
+        return Err(invalid(format!(
+            "temperature must be {lo}-{hi} K, got {}",
+            num(kelvin)
+        )));
+    }
+    Ok(())
+}
+
+/// Power, colour and temperature of a light object, as text and data.
+fn light_readback(o: &Obj<'_>) -> PyResult<Option<(String, Value)>> {
+    if o.string("type")? != "LIGHT" {
+        return Ok(None);
+    }
+    let l = o.g("data")?;
+    let kind = l.string("type")?;
+    let power = l.f("energy")?;
+    // A sun's strength is irradiance; every other light is radiant power.
+    let unit = if kind == "SUN" { "W/m²" } else { "W" };
+    let color = floats(&l.g("color")?).unwrap_or_default();
+    let uses = l.b("use_temperature").unwrap_or(false);
+    let temperature = if uses {
+        Some(l.f("temperature")?)
+    } else {
+        None
+    };
+    let mut text = format!(", {} {unit}", num(power));
+    if let Some(t) = temperature {
+        text.push_str(&format!(", {} K", num(t)));
+    }
+    let mut data = json!({"type": kind, "power": power, "unit": unit, "color": color,
+                          "use_temperature": uses});
+    if let Some(t) = temperature {
+        data["temperature_k"] = json!(t);
+        if let Some(c) = l.opt("temperature_color")?.and_then(|c| floats(&c)) {
+            data["temperature_color"] = json!(c);
+        }
+    }
+    Ok(Some((text, data)))
 }
 
 fn duplicate(py: Python<'_>, a: &ObjectArgs, objs: &[Obj<'_>]) -> OpResult {

@@ -3655,3 +3655,483 @@ fn render_settings_and_configure_read_validate_apply_and_roll_back() {
         refused.text
     );
 }
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn material_repair_manifest_and_uv_align() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    let eval = |mcp: &mut Mcp, code: &str| -> String {
+        mcp.ok("exec", json!({"code": code, "read_only": true}))
+            .text
+    };
+    let revision = |mcp: &mut Mcp| -> u64 {
+        mcp.ok("file", json!({})).data["revision"]
+            .as_u64()
+            .expect("file reports the revision")
+    };
+    let dir = std::env::temp_dir().join(format!("bmcp_e2e_wpf_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Tiny valid 1x1 PNG.
+    let png: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2,
+        0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 8, 215, 99, 248, 207, 192, 0, 0,
+        3, 1, 1, 0, 24, 221, 141, 176, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    for name in [
+        "Brick_diffuse",
+        "Brick_normal",
+        "Brick_gloss",
+        "Brick_opacity",
+        "Brick_diffuse_v2",
+        "Wall.1001",
+        "Wall.1002",
+        "Wall.1003",
+    ] {
+        std::fs::write(dir.join(format!("{name}.png")), png).unwrap();
+    }
+    let d = dir.to_string_lossy().replace('\\', "/");
+
+    // A textured material, sent through an FBX round trip.
+    mcp.ok(
+        "exec",
+        json!({"code": format!("bpy.ops.mesh.primitive_plane_add(size=2)\no = C.active_object\no.name = 'E2E_Brick'\nm = D.materials.new('Brick')\no.data.materials.append(m)\nt = m.node_tree\nb = t.nodes['Principled BSDF']\ndef tex(n):\n    x = t.nodes.new('ShaderNodeTexImage')\n    x.image = D.images.load('{d}/' + n + '.png')\n    return x\nc = tex('Brick_diffuse')\nt.links.new(c.outputs[0], b.inputs['Base Color'])\nn = tex('Brick_normal')\nnm = t.nodes.new('ShaderNodeNormalMap')\nt.links.new(n.outputs[0], nm.inputs['Color'])\nt.links.new(nm.outputs[0], b.inputs['Normal'])\ng = tex('Brick_gloss')\nt.links.new(g.outputs[0], b.inputs['Roughness'])\nop = tex('Brick_opacity')\nt.links.new(op.outputs[0], b.inputs['Alpha'])")}),
+    );
+    let fbx = dir.join("brick.fbx");
+    mcp.ok(
+        "file",
+        json!({"action": "export", "path": fbx, "objects": ["E2E_Brick"]}),
+    );
+    mcp.ok("file", json!({"action": "new", "discard_changes": true}));
+    mcp.ok("file", json!({"action": "import", "path": fbx}));
+    // What other exporters leave behind: the normal map read as sRGB and
+    // wired straight into Normal, the opacity map not connected.
+    mcp.ok(
+        "exec",
+        json!({"code": "t = D.materials['Brick'].node_tree\nb = [n for n in t.nodes if n.bl_idname == 'ShaderNodeBsdfPrincipled'][0]\nimg = lambda k: [n for n in t.nodes if n.bl_idname == 'ShaderNodeTexImage' and k in n.image.name.lower()][0]\nfor n in [n for n in t.nodes if n.bl_idname == 'ShaderNodeNormalMap']:\n    t.nodes.remove(n)\nnrm = img('normal')\nt.links.new(nrm.outputs['Color'], b.inputs['Normal'])\nnrm.image.colorspace_settings.name = 'sRGB'\nop = img('opacity')\nfor l in list(op.outputs['Color'].links):\n    t.links.remove(l)"}),
+    );
+    let state = "t = D.materials['Brick'].node_tree\nb = [n for n in t.nodes if n.bl_idname == 'ShaderNodeBsdfPrincipled'][0]\nimg = lambda k: [n for n in t.nodes if n.bl_idname == 'ShaderNodeTexImage' and k in n.image.name.lower()][0]\nsrc = lambda s: b.inputs[s].links[0].from_node.bl_idname if b.inputs[s].is_linked else None\n(img('normal').image.colorspace_settings.name, src('Normal'), src('Roughness'), src('Alpha'), len([n for n in t.nodes if n.bl_idname == 'ShaderNodeNormalMap']))";
+    let broken = eval(&mut mcp, state);
+    assert!(
+        broken.contains("('sRGB', 'ShaderNodeTexImage', 'ShaderNodeTexImage', None, 0)"),
+        "{broken}"
+    );
+
+    // Dry run: every fix reported, nothing changed.
+    let before = revision(&mut mcp);
+    let preview = mcp.ok("material", json!({"action": "repair", "dry_run": true}));
+    assert!(!preview.text.contains("changes:"), "{}", preview.text);
+    let fixes = |out: &Outcome| -> Vec<String> {
+        out.data["fixes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                format!(
+                    "{}:{}",
+                    f["role"].as_str().unwrap_or("-"),
+                    f["fix"].as_str().unwrap()
+                )
+            })
+            .collect()
+    };
+    let planned = fixes(&preview);
+    for want in [
+        "normal:non_color",
+        "normal:normal_map_node",
+        "gloss:invert_gloss",
+        "opacity:link_alpha",
+    ] {
+        assert!(
+            planned.contains(&want.to_string()),
+            "{want}: {}",
+            preview.text
+        );
+    }
+    assert_eq!(eval(&mut mcp, state), broken);
+    assert_eq!(revision(&mut mcp), before);
+
+    let repaired = mcp.ok("material", json!({"action": "repair", "name": "Brick*"}));
+    assert_eq!(fixes(&repaired), planned, "{}", repaired.text);
+    assert!(repaired.text.contains("Applied"), "{}", repaired.text);
+    let fixed = eval(&mut mcp, state);
+    assert!(
+        fixed.contains(
+            "('Non-Color', 'ShaderNodeNormalMap', 'ShaderNodeInvert', 'ShaderNodeTexImage', 1)"
+        ),
+        "{fixed}"
+    );
+    assert!(revision(&mut mcp) > before);
+    let again = mcp.ok("material", json!({"action": "repair"}));
+    assert_eq!(
+        again.data["fixes"],
+        json!([]),
+        "repair is idempotent: {}",
+        again.text
+    );
+    let no_match = mcp.call("material", json!({"action": "repair", "name": "Nope*"}));
+    assert!(
+        no_match.error && no_match.text.contains("Brick"),
+        "{}",
+        no_match.text
+    );
+
+    // List detail, the objects filter and paging.
+    let detail = mcp.ok(
+        "material",
+        json!({"action": "list", "objects": ["E2E_Brick*"], "detail": true}),
+    );
+    assert_eq!(detail.data["total"], 1, "{}", detail.text);
+    let inputs = detail.data["materials"][0]["inputs"].as_array().unwrap();
+    let input = |name: &str| {
+        inputs
+            .iter()
+            .find(|i| i["input"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("{name} missing: {}", detail.text))
+    };
+    let rough = input("Roughness");
+    assert_eq!(rough["via"], json!(["Invert"]), "{rough}");
+    assert!(rough["image"].as_str().unwrap().contains("Brick_gloss"));
+    assert_eq!(rough["colorspace"], "Non-Color");
+    assert_eq!(rough["missing"], false);
+    assert!(rough["path"].as_str().unwrap().ends_with("Brick_gloss.png"));
+    assert_eq!(input("Normal")["via"], json!(["NormalMap"]));
+    assert_eq!(input("Metallic")["linked"], false);
+    assert!(input("Metallic")["value"].is_number());
+    mcp.ok(
+        "exec",
+        json!({"code": "for i in range(5):\n    D.materials.new('E2E_Page_%d' % i)"}),
+    );
+    let page = mcp.ok(
+        "material",
+        json!({"action": "list", "name": "E2E_Page_*", "limit": 2, "detail": true}),
+    );
+    assert_eq!(page.data["total"], 5);
+    assert_eq!(page.data["materials"].as_array().unwrap().len(), 2);
+    assert_eq!(page.data["next_offset"], 2);
+    assert_eq!(page.data["materials"][0]["name"], "E2E_Page_0");
+    let last = mcp.ok(
+        "material",
+        json!({"action": "list", "name": "E2E_Page_*", "limit": 2, "offset": 4}),
+    );
+    assert_eq!(last.data["materials"][0]["name"], "E2E_Page_4");
+    assert!(last.data.get("next_offset").is_none(), "{}", last.text);
+    let past = mcp.call(
+        "material",
+        json!({"action": "list", "name": "E2E_Page_*", "offset": 9}),
+    );
+    assert!(past.error && past.text.contains("0-4"), "{}", past.text);
+
+    // Emission and light colour temperature.
+    let lamp = mcp.ok(
+        "material",
+        json!({"name": "E2E_Lamp", "temperature": 3000, "emission_strength": 5.0}),
+    );
+    assert_eq!(lamp.data["temperature_k"], 3000.0);
+    let warm: Vec<f64> = serde_json::from_value(lamp.data["emission_color"].clone()).unwrap();
+    assert!(warm[0] > warm[1] && warm[1] > warm[2], "{warm:?}");
+    let both = mcp.call(
+        "material",
+        json!({"name": "E2E_Lamp", "temperature": 3000, "emission": [1, 1, 1]}),
+    );
+    assert!(
+        both.error && both.text.contains("not both"),
+        "{}",
+        both.text
+    );
+    let emissive = mcp.ok("material", json!({"action": "list", "emissive": true}));
+    let names: Vec<&str> = emissive.data["materials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["name"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"E2E_Lamp") && !names.contains(&"Brick"),
+        "{}",
+        emissive.text
+    );
+    assert_eq!(emissive.data["materials"][0]["emission"]["strength"], 5.0);
+    let light = mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "area", "name": "E2E_Warm", "temperature": 3000,
+               "options": {"energy": 250}}),
+    );
+    let l = &light.data["light"];
+    assert_eq!(l["temperature_k"], 3000.0, "{}", light.text);
+    assert_eq!(l["power"], 250.0);
+    assert_eq!(l["unit"], "W");
+    assert!(
+        light.text.contains("250 W") && light.text.contains("3000 K"),
+        "{}",
+        light.text
+    );
+    // The black body of the material matches Blender's own light colour.
+    let native: Vec<f64> = serde_json::from_value(l["temperature_color"].clone()).unwrap();
+    for (a, b) in warm.iter().zip(&native) {
+        assert!((a - b).abs() < 0.03, "{warm:?} vs {native:?}");
+    }
+    assert!(
+        eval(
+            &mut mcp,
+            "l = D.objects['E2E_Warm'].data\n(l.use_temperature, round(l.temperature))"
+        )
+        .contains("(True, 3000)")
+    );
+    let sun = mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "sun", "options": {"energy": 3}}),
+    );
+    assert_eq!(sun.data["light"]["unit"], "W/m²");
+    assert_eq!(sun.data["light"]["use_temperature"], false);
+    let cube = mcp.call(
+        "object",
+        json!({"action": "create", "kind": "cube", "temperature": 3000}),
+    );
+    assert!(
+        cube.error && cube.text.contains("point, sun, spot, area"),
+        "{}",
+        cube.text
+    );
+    let cold = mcp.call(
+        "object",
+        json!({"action": "create", "kind": "point", "temperature": 100}),
+    );
+    assert!(
+        cold.error && cold.text.contains("800-20000"),
+        "{}",
+        cold.text
+    );
+
+    // Manifest: returned, then written, without touching the scene.
+    let shown = mcp.ok("material", json!({"action": "manifest", "name": "Brick"}));
+    assert_eq!(
+        shown.data["manifest"]["materials"][0]["name"], "Brick",
+        "{}",
+        shown.text
+    );
+    let before = revision(&mut mcp);
+    let path = dir.join("manifest").join("materials.json");
+    let written = mcp.ok(
+        "material",
+        json!({"action": "manifest", "objects": ["E2E_Brick"], "path": path}),
+    );
+    assert!(!written.text.contains("changes:"), "{}", written.text);
+    assert_eq!(revision(&mut mcp), before);
+    assert_eq!(written.data["materials"], 1);
+    let manifest: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(manifest["version"], 1);
+    assert!(manifest["blender"].as_str().unwrap().starts_with('5'));
+    let brick = &manifest["materials"][0];
+    assert_eq!(brick["name"], "Brick");
+    assert_eq!(brick["shader"], "ShaderNodeBsdfPrincipled");
+    assert_eq!(brick["users"], json!(["E2E_Brick"]));
+    assert!(brick["values"]["Metallic"].is_number(), "{brick}");
+    let maps = brick["maps"].as_array().unwrap();
+    assert_eq!(maps.len(), 4, "{brick}");
+    let normal = maps
+        .iter()
+        .find(|m| m["input"] == "Normal")
+        .unwrap_or_else(|| panic!("no normal map: {brick}"));
+    assert_eq!(normal["via"], json!(["NormalMap"]));
+    assert_eq!(normal["role"], "normal");
+    assert_eq!(normal["colorspace"], "Non-Color");
+    assert_eq!(normal["missing"], false);
+    let abs = normal["path"].as_str().unwrap();
+    assert!(
+        abs.starts_with('/') && abs.ends_with("Brick_normal.png"),
+        "{abs}"
+    );
+    assert_eq!(normal["mapping"]["coordinates"], "UV");
+    assert_eq!(normal["mapping"]["extension"], "REPEAT");
+    let base = maps.iter().find(|m| m["input"] == "Base Color").unwrap();
+    assert_eq!(base["colorspace"], "sRGB");
+
+    // Repoint one image to a new file, keeping the wiring and colour space.
+    let diffuse = base["image"].as_str().unwrap().to_string();
+    let v2 = dir.join("Brick_diffuse_v2.png");
+    let swapped = mcp.ok(
+        "material",
+        json!({"action": "textures", "mode": "replace", "images": [diffuse], "path": v2}),
+    );
+    assert_eq!(swapped.data["replaced"]["colorspace"], "sRGB");
+    assert!(
+        swapped.data["replaced"]["new"]
+            .as_str()
+            .unwrap()
+            .ends_with("Brick_diffuse_v2.png")
+    );
+    let rewired = eval(
+        &mut mcp,
+        "b = [n for n in D.materials['Brick'].node_tree.nodes if n.bl_idname == 'ShaderNodeBsdfPrincipled'][0]\ni = b.inputs['Base Color'].links[0].from_node.image\n(i.filepath.endswith('Brick_diffuse_v2.png'), i.colorspace_settings.name)",
+    );
+    assert!(rewired.contains("(True, 'sRGB')"), "{rewired}");
+    let many = mcp.call(
+        "material",
+        json!({"action": "textures", "mode": "replace", "images": ["Brick_*"], "path": v2}),
+    );
+    assert!(
+        many.error && many.text.contains("one image"),
+        "{}",
+        many.text
+    );
+    let nofile = mcp.call(
+        "material",
+        json!({"action": "textures", "mode": "replace", "images": [diffuse], "path": dir.join("nope.png")}),
+    );
+    assert!(
+        nofile.error && nofile.text.contains("no file at"),
+        "{}",
+        nofile.text
+    );
+    let reloaded = mcp.ok(
+        "material",
+        json!({"action": "textures", "mode": "reload", "images": ["Brick_*"]}),
+    );
+    assert_eq!(
+        reloaded.data["changed"].as_array().unwrap().len(),
+        4,
+        "{}",
+        reloaded.text
+    );
+
+    // UDIM sets are checked tile by tile.
+    mcp.ok(
+        "exec",
+        json!({"code": format!("img = D.images.load('{d}/Wall.1001.png')\nimg.name = 'E2E_Wall'\nimg.source = 'TILED'\n[t.number for t in img.tiles]")}),
+    );
+    std::fs::remove_file(dir.join("Wall.1003.png")).unwrap();
+    std::fs::write(dir.join("Wall.1004.png"), png).unwrap();
+    let tiles = mcp.ok(
+        "material",
+        json!({"action": "textures", "images": ["E2E_Wall"]}),
+    );
+    let wall = &tiles.data["images"][0];
+    assert_eq!(wall["udim"]["tiles"], json!([1001, 1002, 1003]), "{wall}");
+    assert_eq!(wall["udim"]["missing_tiles"], json!([1003]));
+    assert_eq!(wall["udim"]["unloaded_tiles"], json!([1004]));
+    assert_eq!(wall["missing"], true);
+
+    // UV direction: a plane turned 30 degrees about Z keeps its UVs.
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "plane", "name": "E2E_Deck", "rotation": [0, 0, 30],
+               "options": {"size": 2}}),
+    );
+    let audit = mcp.ok(
+        "uv",
+        json!({"objects": ["E2E_Deck"], "method": "audit", "direction": [1, 0, 0]}),
+    );
+    let deck = &audit.data["objects"][0];
+    let off = deck["orientation"]["max_deg"].as_f64().unwrap();
+    assert!((off - 30.0).abs() < 0.01, "{}", audit.text);
+    assert_eq!(deck["orientation"]["islands_over_tolerance"], 1);
+    assert!((deck["texel_density"]["median"].as_f64().unwrap() - 2.0).abs() < 1e-4);
+    assert!(audit.text.contains("m per UV unit"), "{}", audit.text);
+    let aligned = mcp.ok(
+        "uv",
+        json!({"objects": ["E2E_Deck"], "method": "align", "direction": [1, 0, 0]}),
+    );
+    let res = &aligned.data["objects"][0];
+    assert_eq!(res["rotated"], 1, "{}", aligned.text);
+    assert!(
+        res["residual_deg"].as_f64().unwrap() < 0.5,
+        "{}",
+        aligned.text
+    );
+    assert_eq!(res["within_tolerance"], true);
+    let audit = mcp.ok(
+        "uv",
+        json!({"objects": ["E2E_Deck"], "method": "audit", "direction": [1, 0, 0]}),
+    );
+    assert!(
+        audit.data["objects"][0]["orientation"]["max_deg"]
+            .as_f64()
+            .unwrap()
+            < 0.5,
+        "{}",
+        audit.text
+    );
+    // By an edge of the mesh, after turning the UVs away again.
+    mcp.ok(
+        "uv",
+        json!({"objects": ["E2E_Deck"], "method": "transform", "rotation": 50}),
+    );
+    let by_edge = mcp.ok(
+        "uv",
+        json!({"objects": ["E2E_Deck"], "method": "align", "edge": [0, 1]}),
+    );
+    assert!(
+        by_edge.data["objects"][0]["residual_deg"].as_f64().unwrap() < 0.5,
+        "{}",
+        by_edge.text
+    );
+    let edge_dir = eval(
+        &mut mcp,
+        "o = D.objects['E2E_Deck']\nv = o.data.vertices\nd = o.matrix_world.to_3x3() @ (v[1].co - v[0].co)\nd.normalized().to_tuple(3)",
+    );
+    let audit = mcp.ok(
+        "uv",
+        json!({"objects": ["E2E_Deck"], "method": "audit", "edge": [0, 1]}),
+    );
+    assert!(
+        audit.data["objects"][0]["orientation"]["max_deg"]
+            .as_f64()
+            .unwrap()
+            < 0.5,
+        "{edge_dir}: {}",
+        audit.text
+    );
+    let up = mcp.ok(
+        "uv",
+        json!({"objects": ["E2E_Deck"], "method": "align", "direction": [0, 0, 1]}),
+    );
+    assert_eq!(up.data["objects"][0]["rotated"], 0, "{}", up.text);
+    assert!(up.text.contains("perpendicular"), "{}", up.text);
+    let bad_edge = mcp.call(
+        "uv",
+        json!({"objects": ["E2E_Deck"], "method": "align", "edge": [0, 9]}),
+    );
+    assert!(
+        bad_edge.error && bad_edge.text.contains("0-3"),
+        "{}",
+        bad_edge.text
+    );
+    // A linked copy shares the mesh and its UVs: it is aligned once.
+    mcp.ok(
+        "object",
+        json!({"action": "duplicate", "objects": ["E2E_Deck"], "linked": true}),
+    );
+    let shared = mcp.ok(
+        "uv",
+        json!({"objects": ["E2E_Deck*"], "method": "align", "direction": [1, 0, 0]}),
+    );
+    assert!(shared.text.contains("shares mesh"), "{}", shared.text);
+    assert_eq!(
+        shared.data["objects"].as_array().map(Vec::len),
+        Some(1),
+        "{}",
+        shared.text
+    );
+    let neither = mcp.call("uv", json!({"objects": ["E2E_Deck"], "method": "align"}));
+    assert!(
+        neither.error && neither.text.contains("direction"),
+        "{}",
+        neither.text
+    );
+
+    // The new actions run as batch steps.
+    let batch = mcp.ok(
+        "batch",
+        json!({"steps": [
+            {"op": "material", "args": {"action": "repair", "dry_run": true}},
+            {"op": "uv", "args": {"objects": ["E2E_Deck"], "method": "align", "direction": [0, 1, 0]}},
+            {"op": "material", "args": {"action": "list", "emissive": true}},
+        ]}),
+    );
+    assert!(!batch.error, "{}", batch.text);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    mcp.ok("session", json!({"action": "close"}));
+}

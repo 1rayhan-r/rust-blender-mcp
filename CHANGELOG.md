@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- `material action=list` takes an `objects` filter, `offset`/`limit` paging, `detail=true` (every main input with its value, the node driving it, and the image behind it: path, colour space, missing) and `emissive=true` (only light-emitting materials, with colour and strength). Replies carry structured data.
+- `material action=repair` fixes materials as FBX and OBJ imports from other DCC applications leave them: data maps (normal, bump, roughness, gloss, metallic, opacity, AO) read as Non-Color, colour maps as sRGB, Normal Map nodes for normal maps wired straight into Normal, Bump nodes for height maps in a Normal Map node, gloss maps inverted into Roughness and unconnected opacity maps wired into Alpha. Every fix is reported; `dry_run=true` only reports.
+- `material action=manifest` writes (or returns) JSON of materials with their values, maps (absolute path, colour space, missing, UDIM tiles, nodes in between) and mapping (UV map, scale, offset, rotation), e.g. to rebuild them in another application.
+- `material action=textures` has `mode=replace` (repoint one image to a new file, keeping every link and the colour space) and `mode=reload`. The list checks UDIM sets tile by tile, including numbered files on disk that the image does not load.
+- `temperature` in kelvin on `object action=create` for lights (Blender's native light temperature) and on `material` set for the emission colour (black body, luminance 1). Created lights read back their power in W (W/m² for a sun).
+- `uv method=align` rotates UV islands so a world `direction` or an `edge` of the mesh runs along +U and reports the residual angle; objects sharing a mesh are aligned once. `uv method=audit` reports texel density (metres per UV unit: min, median, max) and, with `direction`, how far each island is off +U.
+
 ## 0.3.0
 
 ### Breaking

@@ -623,7 +623,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Objects without a script: create primitives, lights, cameras, empties, text, curves from points and collection instances; transform (yaw_only keeps objects upright); duplicate; delete; parent; join; apply transforms; move the origin; move to a collection; select; show or hide; rename; convert to mesh; drop onto the surface below; drape onto chosen surface objects (rigidly by origin or lowest point, optionally tilted to the surface normal, or vertex by vertex); scatter seeded copies (linked by default) over surface meshes, avoiding exclude footprints, with structured placement data; set or remove custom properties. shared_policy decides what apply, origin, convert and join do to data shared with other objects. Takes names or globs. One undo step."
+        description = "Objects without a script: create primitives, lights (optionally by colour temperature), cameras, empties, text, curves from points and collection instances; transform (yaw_only keeps objects upright); duplicate; delete; parent; join; apply transforms; move the origin; move to a collection; select; show or hide; rename; convert to mesh; drop onto the surface below; drape onto chosen surface objects (rigidly by origin or lowest point, optionally tilted to the surface normal, or vertex by vertex); scatter seeded copies (linked by default) over surface meshes, avoiding exclude footprints, with structured placement data; set or remove custom properties. shared_policy decides what apply, origin, convert and join do to data shared with other objects. Takes names or globs. One undo step."
     )]
     async fn object(
         &self,
@@ -650,7 +650,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Principled materials from plain values: colour, metallic, roughness, emission, alpha, transmission, and image textures per channel (wired with correct colour spaces and normal map), with texture tiling via uv_scale, uv_offset and uv_rotation. set creates or updates and can assign to objects; linked_policy decides what happens to values aimed at texture-driven inputs. assign and list do the rest; replace swaps one material for another across objects keeping slots; textures lists, packs, unpacks or sets the colour space of images. For anything more elaborate use nodes."
+        description = "Principled materials from plain values: colour, metallic, roughness, emission, alpha, transmission, and image textures per channel (wired with correct colour spaces and normal map), with texture tiling via uv_scale, uv_offset and uv_rotation. set creates or updates and can assign to objects (temperature gives a black-body emission colour); linked_policy decides what happens to values aimed at texture-driven inputs. assign does the rest; list pages through materials (with every input, or only emissive ones); replace swaps one material for another across objects keeping slots; textures lists, packs, unpacks, sets the colour space of, repoints or reloads images; repair fixes what FBX and OBJ imports leave (colour spaces, normal and bump nodes, gloss, opacity); manifest describes materials and their maps as JSON. For anything more elaborate use nodes."
     )]
     async fn material(
         &self,
@@ -670,7 +670,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "UVs: smart project, seam-based unwrap, cube, cylinder, sphere, lightmap pack, repack existing islands, planar projection (optionally in real-world metres per tile), transform (scale, rotate, offset existing UVs), transfer from another object, and a read-only audit (coverage, degenerate faces, islands outside 0-1, custom normals). Can write to a named UV layer. Needed before textures and baking."
+        description = "UVs: smart project, seam-based unwrap, cube, cylinder, sphere, lightmap pack, repack existing islands, planar projection (optionally in real-world metres per tile), transform (scale, rotate, offset existing UVs), transfer from another object, align (rotate islands so a direction runs along +U), and a read-only audit (coverage, degenerate faces, islands outside 0-1, custom normals, texel density, orientation). Can write to a named UV layer. Needed before textures and baking."
     )]
     async fn uv(&self, Parameters(args): Parameters<UvArgs>) -> Result<CallToolResult, McpError> {
         self.run(Op::Uv(args)).await
