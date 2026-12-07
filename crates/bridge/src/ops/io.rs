@@ -796,7 +796,7 @@ fn collect_files(roots: &[String]) -> Result<HashMap<String, Vec<PathBuf>>, OpEr
     Ok(index)
 }
 
-fn abspath(py: Python<'_>, raw: &str, lib: Option<&Obj<'_>>) -> PyResult<String> {
+pub(crate) fn abspath(py: Python<'_>, raw: &str, lib: Option<&Obj<'_>>) -> PyResult<String> {
     let f = bpy(py)?.path("path.abspath")?;
     let res = match lib {
         Some(l) if !l.is_none() => f.call((raw,), Some(&kwargs!(py, "library" => l)))?,
@@ -1236,6 +1236,7 @@ pub fn file(py: Python<'_>, a: &FileArgs) -> OpResult {
         FileAction::Validate => validate(py, a, &current),
         FileAction::Export => export(py, &a.to_export()),
         FileAction::Import => import(py, &a.to_import()),
+        FileAction::Dedupe => crate::ops::dedupe::run(py, a),
     }
 }
 

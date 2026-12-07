@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- `scene` has inventory columns: `matrix` (world matrix), `props` (custom properties), `light` (type, power in W or W/m² for suns, colour, temperature, size or angle), `cam` (type, lens and field of view or ortho scale, sensor, shift, clipping), `tris` (evaluated triangles) and `inst` (what the object instances and how many). They also come back as structured data. `instances=true` lists the evaluated instance occurrences instead (collection, Geometry Nodes, vertex/face and particle instances, nested ones flattened) with instancer, prototype, world matrix, instanced collection and persistent id, paged with `limit` and `offset`.
+- `measure action=check profile=heavy` reports what makes a scene heavy to render: the top objects by evaluated triangles including the instances they place, totals, texture memory per image, identical meshes that are not shared (with the memory dedupe recovers), duplicate images and material copies, coincident duplicate objects, render subdivision above `max_subdiv`, heavy objects hidden in the viewport that still render, render-only modifiers, and an estimated render memory. Text and structured data.
+- `file action=dedupe` merges identical datablocks into one shared datablock and remaps their users: meshes with the same geometry, UVs, normals, smoothing, attributes and material slots (independent of vertex order); images of the same file or packed data with the same colour space; and numbered material copies (`Wood.001`) whose settings and node tree match the original. It reports what merges and the memory saved; `dry_run=true` only plans, `kinds` limits it to meshes, images or materials. One undo step.
+- `object action=delete` takes `dry_run` (list what would go and every reference to it: children, modifiers, Geometry Nodes inputs, constraints, instanced collections, drivers, scene cameras, depth-of-field focus, particles, curve bevel/taper), `include_children`, and `mode=unlink` to take objects out of every collection while keeping them and their data, so references stay valid. A real delete reports the references it cleared.
+- `object action=proxy` makes objects light in the viewport only: `options.display` (bounds or wire) or `options.decimate` (a viewport-only Decimate modifier); `options.clear=true` restores them.
+- `object action=collection` has the modes `create` (under `parent`), `rename`, `reparent` and `flags`; `options.hide_render`, `hide_viewport` and `hide_select` set the collection's flags with any mode.
+
 ## 0.3.0
 
 ### Breaking

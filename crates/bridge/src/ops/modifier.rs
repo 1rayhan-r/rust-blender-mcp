@@ -12,15 +12,15 @@ use pyo3::prelude::*;
 use serde_json::{Map, Value, json};
 
 /// One input socket of a node group's interface.
-struct Input {
-    identifier: String,
-    name: String,
+pub(crate) struct Input {
+    pub(crate) identifier: String,
+    pub(crate) name: String,
     /// Socket type without the "NodeSocket" prefix: Float, Int, Object, ...
-    kind: String,
+    pub(crate) kind: String,
 }
 
 /// The input sockets of a Geometry Nodes group, panels flattened.
-fn gn_inputs(group: &Obj<'_>) -> PyResult<Vec<Input>> {
+pub(crate) fn gn_inputs(group: &Obj<'_>) -> PyResult<Vec<Input>> {
     let mut out = Vec::new();
     for item in group.path("interface.items_tree")?.each()? {
         if item.string("item_type")? != "SOCKET" || item.string("in_out")? != "INPUT" {
@@ -39,7 +39,7 @@ fn gn_inputs(group: &Obj<'_>) -> PyResult<Vec<Input>> {
 /// Where Blender 5.2+ keeps the input values of a NODES modifier
 /// (modifier.properties.inputs); None on older versions, which store them
 /// as ID properties on the modifier itself.
-fn input_values<'py>(m: &Obj<'py>) -> Option<Obj<'py>> {
+pub(crate) fn input_values<'py>(m: &Obj<'py>) -> Option<Obj<'py>> {
     m.getattr("properties").ok()?.getattr("inputs").ok()
 }
 

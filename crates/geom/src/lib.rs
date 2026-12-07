@@ -3,6 +3,9 @@
 
 use std::collections::HashMap;
 
+pub mod inventory;
+pub use inventory::*;
+
 /// Raw arrays of one mesh in Blender's layout.
 #[derive(Default, Clone)]
 pub struct MeshData {
