@@ -27,6 +27,7 @@ pub mod object;
 pub mod object_admin;
 pub mod render;
 pub mod render_cfg;
+pub mod render_passes;
 pub mod scatter;
 pub mod scene;
 pub mod scene_inventory;

@@ -908,7 +908,7 @@ fn capture(scene: &Obj<'_>) -> Result<Value, OpErr> {
 }
 
 /// Puts a captured viewpoint back. Returns what could not be restored.
-fn restore(py: Python<'_>, scene: &Obj<'_>, vp: &Value) -> Result<Vec<String>, OpErr> {
+pub(crate) fn restore(py: Python<'_>, scene: &Obj<'_>, vp: &Value) -> Result<Vec<String>, OpErr> {
     let mut skipped = Vec::new();
     let cam_name = vp["camera"]
         .as_str()

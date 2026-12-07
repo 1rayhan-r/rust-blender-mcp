@@ -261,7 +261,7 @@ pub fn module_file_name() -> &'static str {
 
 /// Copies the bridge into a private directory Blender can import it from.
 /// Windows locks a loaded module, so a changed build gets a fresh directory.
-fn runtime_bridge_dir() -> anyhow::Result<PathBuf> {
+pub(crate) fn runtime_bridge_dir() -> anyhow::Result<PathBuf> {
     let src = bridge_library()?;
     let meta = std::fs::metadata(&src)?;
     let stamp = meta

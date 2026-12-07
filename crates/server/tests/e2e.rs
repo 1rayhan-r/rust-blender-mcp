@@ -31,8 +31,13 @@ impl Mcp {
     }
 
     fn start_with(args: &[&str]) -> Self {
+        Self::start_env(args, &[])
+    }
+
+    fn start_env(args: &[&str], env: &[(&str, &str)]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_rust-blender-mcp"))
             .args(args)
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -917,7 +922,23 @@ fn async_render_job_start_poll_and_cropped_image() {
     let mut mcp = Mcp::start();
     mcp.ok("session", json!({"action": "launch", "headless": true}));
 
-    let out_path = std::env::temp_dir().join(format!("bmcp_e2e_async_{}.png", std::process::id()));
+    // A bad frame range is refused as the blocking render refuses it, before
+    // any checkpoint or worker exists.
+    let invalid = mcp.call("render", json!({"action": "start", "frames": [5, 3, 1]}));
+    assert!(
+        invalid.error && invalid.text.contains("frames: end is before start"),
+        "{}",
+        invalid.text
+    );
+    let jobs = mcp.ok("render", json!({"action": "status"}));
+    assert_eq!(jobs.data["jobs"], json!([]));
+
+    // The output is exactly the file asked for: dots in the stem and an
+    // upper-case extension stay, and a neighbouring shot.png is not touched.
+    let adjacent = std::env::temp_dir().join(format!("bmcp_e2e_async_{}.png", std::process::id()));
+    std::fs::write(&adjacent, b"preexisting output").unwrap();
+    let out_path = adjacent.with_extension("jpg.PNG");
+    let slashes = |p: &str| p.replace('\\', "/");
     let started = mcp.ok(
         "render",
         json!({
@@ -949,6 +970,32 @@ fn async_render_job_start_poll_and_cropped_image() {
         std::thread::sleep(Duration::from_millis(200));
     }
     assert_eq!(final_state, "succeeded", "job data: {last_data}");
+    assert_eq!(
+        slashes(last_data["output"].as_str().unwrap_or("")),
+        slashes(&out_path.to_string_lossy()),
+        "{last_data}"
+    );
+    let written = std::fs::metadata(&out_path)
+        .expect("the requested file exists")
+        .len();
+    assert_eq!(
+        last_data["size_bytes"].as_u64(),
+        Some(written),
+        "{last_data}"
+    );
+    assert!(written > 0 && last_data["error"].is_null(), "{last_data}");
+    assert_eq!(std::fs::read(&adjacent).unwrap(), b"preexisting output");
+    // No temporary file is left next to the output.
+    let leftovers = std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with(&format!("bmcp_e2e_async_{}", std::process::id()))
+                && n.contains(".bmcp_part")
+        })
+        .count();
+    assert_eq!(leftovers, 0);
 
     let img = mcp.ok(
         "render",
@@ -959,6 +1006,7 @@ fn async_render_job_start_poll_and_cropped_image() {
     assert_eq!(img.data["preview_size"], json!([48, 32]));
 
     let _ = std::fs::remove_file(&out_path);
+    let _ = std::fs::remove_file(&adjacent);
     mcp.ok("session", json!({"action": "close"}));
 }
 
@@ -5734,4 +5782,406 @@ abs(c.x - {cx}) < 1e-3 and abs(c.y - ({cy} + 5)) < 1e-3 and abs(c.z - 2) < 1e-3"
 
     mcp.ok("session", json!({"action": "close"}));
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Channel names of every part of an OpenEXR file.
+fn exr_channels(bytes: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let multipart = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) & 0x1000 != 0;
+    let mut i = 8;
+    let cstr = |i: &mut usize| {
+        let end = *i + bytes[*i..].iter().position(|&b| b == 0).unwrap();
+        let s = String::from_utf8_lossy(&bytes[*i..end]).into_owned();
+        *i = end + 1;
+        s
+    };
+    loop {
+        let name = cstr(&mut i);
+        if name.is_empty() {
+            // End of one header; an empty name right after ends the list.
+            if !multipart || bytes[i] == 0 {
+                break;
+            }
+            continue;
+        }
+        let _kind = cstr(&mut i);
+        let size = i32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
+        i += 4;
+        if name == "channels" {
+            let mut j = i;
+            while bytes[j] != 0 {
+                out.push(cstr(&mut j));
+                j += 16;
+            }
+        }
+        i += size;
+    }
+    out
+}
+
+fn mean_luminance(path: &std::path::Path) -> f64 {
+    let img = image::open(path).unwrap().to_rgb8();
+    let sum: f64 = img
+        .pixels()
+        .map(|p| 0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64)
+        .sum();
+    sum / (img.width() * img.height()) as f64
+}
+
+fn distinct_colors(path: &std::path::Path) -> usize {
+    let img = image::open(path).unwrap().to_rgb8();
+    img.pixels()
+        .map(|p| p.0)
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+}
+
+fn wait_for_job(mcp: &mut Mcp, job_id: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let st = mcp.ok("render", json!({"action": "status", "job_id": job_id}));
+        if st.data["state"] != "running" || Instant::now() > deadline {
+            return st.data;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn render_passes_multi_camera_and_settings() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    mcp.ok(
+        "exec",
+        json!({"code": "\
+for o in list(D.objects): D.objects.remove(o)
+for i, x in enumerate((-1.6, 0.0, 1.6)):
+    me = bpy.data.meshes.new(f'E2EP_Box{i}')
+    import bmesh
+    bm = bmesh.new(); bmesh.ops.create_cube(bm, size=1.0); bm.to_mesh(me); bm.free()
+    o = D.objects.new(f'E2EP_Box{i}', me); o.location = (x, 0, 0.5)
+    m = D.materials.new(f'E2EP_Mat{i}'); m.diffuse_color = (0.3 * i + 0.1, 0.4, 0.6, 1); me.materials.append(m)
+    C.scene.collection.objects.link(o)
+for name, loc, rot in (('E2EP_CamA', (0, -7, 1.5), (1.45, 0, 0)), ('E2EP_CamB', (6, -5, 3), (1.2, 0, 0.87))):
+    cam = D.objects.new(name, D.cameras.new(name)); cam.location = loc; cam.rotation_euler = rot
+    C.scene.collection.objects.link(cam)
+light = D.objects.new('E2EP_Sun', D.lights.new('E2EP_Sun', 'SUN')); light.rotation_euler = (0.6, 0.2, 0.4)
+C.scene.collection.objects.link(light)
+C.scene.camera = D.objects['E2EP_CamA']
+len(D.objects)"}),
+    );
+    let dir = std::env::temp_dir().join(format!("bmcp_e2e_passes_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let revision = |mcp: &mut Mcp| mcp.ok("scene", json!({})).data["revision"].clone();
+    let r0 = revision(&mut mcp);
+
+    // Every temporary setting below is put back: settings reads the same after.
+    let before = mcp.ok("render", json!({"action": "settings"})).data["settings"].clone();
+    assert!(before["region"].is_object() && before["passes"].is_array());
+
+    // Bad names come back with the valid ones.
+    let bad = mcp.call("render", json!({"engine": "CYCLES", "passes": ["zdepth"]}));
+    assert!(
+        bad.error
+            && bad.text.contains("unknown pass 'zdepth'")
+            && bad.text.contains("cryptomatte_object"),
+        "{}",
+        bad.text
+    );
+    let bad = mcp.call(
+        "render",
+        json!({"engine": "BLENDER_EEVEE", "passes": ["object_index"]}),
+    );
+    assert!(
+        bad.error && bad.text.contains("not available in BLENDER_EEVEE"),
+        "{}",
+        bad.text
+    );
+    let bad = mcp.call("render", json!({"cameras": ["Nope*"]}));
+    assert!(bad.error && bad.text.contains("E2EP_CamA"), "{}", bad.text);
+    let bad = mcp.call("render", json!({"engine": "CYCLES", "file_format": "mp4"}));
+    assert!(bad.error && bad.text.contains("frames"), "{}", bad.text);
+
+    // Two cameras, PNG passes, automatic indices and light groups, blocking.
+    let run_dir = dir.join("run");
+    let run = mcp.ok(
+        "render",
+        json!({"engine": "CYCLES", "samples": 1, "resolution": [32, 32],
+               "cameras": ["E2EP_Cam*"], "passes": ["z", "normal", "object_index", "cryptomatte_object"],
+               "pass_format": "png", "index_passes": "auto", "light_groups": "per_light",
+               "output": run_dir, "preview_size": 64}),
+    );
+    assert_eq!(run.images, 1, "{}", run.text);
+    let cells = run.data["cells"].as_array().unwrap();
+    assert_eq!(cells.len(), 2, "{}", run.text);
+    let legend = run.data["legend"]["object_index"].as_object().unwrap();
+    assert_eq!(legend.len(), 3, "{legend:?}");
+    for i in 0..3 {
+        assert!(
+            legend.values().any(|v| v == &json!(format!("E2EP_Box{i}"))),
+            "{legend:?}"
+        );
+    }
+    assert_eq!(run.data["light_groups"], json!(["E2EP_Sun", "world"]));
+    for (cell, cam) in cells.iter().zip(["E2EP_CamA", "E2EP_CamB"]) {
+        assert_eq!(cell["camera"], cam);
+        assert_eq!(cell["state"], "succeeded", "{cell}");
+        assert_eq!(cell["sha256"].as_str().unwrap().len(), 64);
+        let out = std::path::Path::new(cell["output"].as_str().unwrap());
+        assert_eq!(out, run_dir.join(format!("{cam}.png")));
+        assert!(out.is_file());
+        for pass in [
+            "z",
+            "normal",
+            "object_index",
+            "cryptomatte_object",
+            "lg_E2EP_Sun",
+            "lg_world",
+        ] {
+            let file = run_dir.join(format!("{cam}_{pass}.png"));
+            assert!(file.is_file(), "{}", file.display());
+        }
+        let files = cell["files"].as_array().unwrap();
+        let z = files.iter().find(|f| f["pass"] == "z").unwrap();
+        assert!(
+            z["near"].as_f64().unwrap() > 0.0 && z["far"].as_f64() > z["near"].as_f64(),
+            "{z}"
+        );
+        assert_eq!(z["bit_depth"], 16);
+        let index = files.iter().find(|f| f["pass"] == "object_index").unwrap();
+        assert!(index["ids"].as_object().unwrap().len() >= 3, "{index}");
+    }
+    let colors = distinct_colors(&run_dir.join("E2EP_CamA_object_index.png"));
+    assert!(colors >= 3, "{colors} ID colours");
+    // Every temporary setting is back.
+    let restored = mcp.ok(
+        "exec",
+        json!({"code": "vl = C.view_layer\n(sorted(o.pass_index for o in D.objects), len(vl.lightgroups), vl.use_pass_z, vl.use_pass_object_index, vl.use_pass_cryptomatte_object, D.objects['E2EP_Sun'].lightgroup, C.scene.camera.name, C.scene.render.resolution_x)",
+               "read_only": true}),
+    );
+    assert!(
+        restored
+            .text
+            .contains("([0, 0, 0, 0, 0, 0], 0, False, False, False, '', 'E2EP_CamA', 1920)"),
+        "{}",
+        restored.text
+    );
+    assert_eq!(revision(&mut mcp), r0, "a render changes nothing");
+
+    // Exposure variants from one render.
+    let shot = dir.join("ev").join("shot.png");
+    std::fs::create_dir_all(shot.parent().unwrap()).unwrap();
+    let ev = mcp.ok(
+        "render",
+        json!({"engine": "CYCLES", "samples": 1, "resolution": [32, 32], "output": shot,
+               "exposures": [-1, 1], "preview_size": 0}),
+    );
+    let (dark, bright) = (
+        dir.join("ev").join("shot_ev-1.png"),
+        dir.join("ev").join("shot_ev+1.png"),
+    );
+    assert!(dark.is_file() && bright.is_file(), "{}", ev.text);
+    let (ld, lb) = (mean_luminance(&dark), mean_luminance(&bright));
+    assert!(lb > ld + 1.0, "ev+1 {lb} vs ev-1 {ld}");
+    assert_eq!(ev.data["cells"][0]["files"].as_array().unwrap().len(), 2);
+
+    // Light groups per collection, as PNGs next to a PNG beauty.
+    let lg = mcp.ok(
+        "render",
+        json!({"engine": "CYCLES", "samples": 1, "resolution": [32, 32],
+               "output": dir.join("lg").join("shot.png"), "light_groups": "per_collection",
+               "pass_format": "png", "preview_size": 0}),
+    );
+    assert_eq!(
+        lg.data["light_groups"],
+        json!(["Scene_Collection", "world"]),
+        "{}",
+        lg.text
+    );
+    assert!(
+        dir.join("lg")
+            .join("shot_lg_Scene_Collection.png")
+            .is_file()
+    );
+    // An explicit PNG output keeps its format; the passes EXR goes beside it.
+    let beside = mcp.ok(
+        "render",
+        json!({"engine": "CYCLES", "samples": 1, "resolution": [32, 32],
+               "output": dir.join("lg").join("beside.png"), "passes": ["z"], "preview_size": 0}),
+    );
+    assert!(
+        dir.join("lg").join("beside.png").is_file(),
+        "{}",
+        beside.text
+    );
+    let passes_exr = std::fs::read(dir.join("lg").join("beside_passes.exr")).unwrap();
+    assert!(
+        exr_channels(&passes_exr)
+            .iter()
+            .any(|c| c.contains("Depth"))
+    );
+
+    // A region cropped out of the canvas, top-left origin.
+    let region = mcp.ok(
+        "render",
+        json!({"engine": "CYCLES", "samples": 1, "resolution": [32, 32], "file_format": "png",
+               "output": dir.join("region.png"), "region": [0.0, 0.0, 0.5, 0.25],
+               "crop_to_region": true, "denoise": false, "time_limit": 30, "device": "CPU",
+               "preview_size": 0}),
+    );
+    assert_eq!(
+        region.data["region"]["top_left"],
+        json!([0.0, 0.0, 0.5, 0.25])
+    );
+    let png = std::fs::read(dir.join("region.png")).unwrap();
+    assert_eq!(&png[16..24], &[0, 0, 0, 16, 0, 0, 0, 8], "16x8 pixels");
+
+    // An animation as an mp4, per camera, with the frame range put back.
+    let movie_dir = dir.join("movie");
+    let movie = mcp.ok(
+        "render",
+        json!({"engine": "CYCLES", "samples": 1, "resolution": [32, 32], "file_format": "mp4",
+               "frames": [1, 3, 1], "cameras": ["E2EP_CamB"], "output": movie_dir, "preview_size": 0}),
+    );
+    let mp4 = std::fs::read(movie_dir.join("E2EP_CamB.mp4")).unwrap();
+    assert_eq!(&mp4[4..8], b"ftyp", "{}", movie.text);
+    assert_eq!(movie.data["cells"][0]["sha256"].as_str().unwrap().len(), 64);
+    let restored = mcp.ok(
+        "exec",
+        json!({"code": "(C.scene.frame_start, C.scene.frame_end, C.scene.render.image_settings.file_format, C.scene.cycles.device, C.scene.render.use_border)", "read_only": true}),
+    );
+    assert!(
+        restored.text.contains("(1, 250, 'PNG', 'CPU', False)"),
+        "{}",
+        restored.text
+    );
+    let after = mcp.ok("render", json!({"action": "settings"})).data["settings"].clone();
+    assert_eq!(after, before, "the scene's render settings are unchanged");
+
+    // A saved viewpoint renders as a cell into a multilayer EXR, and the
+    // camera it moves is put back.
+    mcp.ok(
+        "stage",
+        json!({"viewpoint_action": "save", "viewpoint": "e2e_front"}),
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "transform", "objects": ["E2EP_CamA"], "location": [0, -9, 2]}),
+    );
+    // An euler past 360 degrees must come back as stored, not re-derived.
+    mcp.ok(
+        "exec",
+        json!({"code": "D.objects['E2EP_CamA'].rotation_euler.z = 7.85398"}),
+    );
+    let r1 = revision(&mut mcp);
+    let exr_dir = dir.join("exr");
+    let exr = mcp.ok(
+        "render",
+        json!({"engine": "CYCLES", "samples": 1, "resolution": [32, 32], "viewpoints": ["e2e_*"],
+               "passes": ["z", "cryptomatte_object"], "output": exr_dir, "preview_size": 0}),
+    );
+    assert_eq!(exr.data["pass_format"], "exr_multilayer");
+    let cell = &exr.data["cells"][0];
+    assert_eq!(
+        (cell["camera"].as_str(), cell["viewpoint"].as_str()),
+        (Some("e2e_front"), Some("e2e_front"))
+    );
+    let file = exr_dir.join("e2e_front.exr");
+    let bytes = std::fs::read(&file).unwrap();
+    assert_eq!(&bytes[..4], &[0x76, 0x2f, 0x31, 0x01], "OpenEXR magic");
+    let channels = exr_channels(&bytes);
+    assert!(channels.iter().any(|c| c.contains("Depth")), "{channels:?}");
+    assert!(
+        channels.iter().any(|c| c.contains("CryptoObject00")),
+        "{channels:?}"
+    );
+    let cam = mcp.ok(
+        "exec",
+        json!({"code": "tuple(round(v, 3) for v in (*D.objects['E2EP_CamA'].location, D.objects['E2EP_CamA'].rotation_euler.z))", "read_only": true}),
+    );
+    assert!(cam.text.contains("(0.0, -9.0, 2.0, 7.854)"), "{}", cam.text);
+    assert_eq!(revision(&mut mcp), r1);
+
+    // Background job over both cameras, then a resume that skips them.
+    let job_dir = dir.join("job");
+    let job_args = json!({"action": "start", "engine": "CYCLES", "samples": 1, "resolution": [32, 32],
+                          "cameras": ["E2EP_CamA", "E2EP_CamB"], "passes": ["z"], "pass_format": "png",
+                          "output": job_dir});
+    let started = mcp.ok("render", job_args.clone());
+    assert_eq!(
+        started.data["cells"].as_array().unwrap().len(),
+        2,
+        "{}",
+        started.text
+    );
+    let job_id = started.data["job_id"].as_str().unwrap().to_string();
+    let status = wait_for_job(&mut mcp, &job_id);
+    assert_eq!(status["state"], "succeeded", "{status}");
+    assert_eq!(status["progress"]["done"], 2);
+    for cell in status["cells"].as_array().unwrap() {
+        assert_eq!(cell["state"], "succeeded", "{cell}");
+        assert_eq!(cell["sha256"].as_str().unwrap().len(), 64, "{cell}");
+        assert!(cell["bytes"].as_u64().unwrap() > 0);
+        assert!(cell["elapsed_s"].as_f64().is_some());
+    }
+    let img = mcp.ok(
+        "render",
+        json!({"action": "image", "job_id": job_id, "camera": "E2EP_CamB", "pass": "z",
+               "crop": [0.0, 0.0, 0.5, 0.5], "preview_size": 64}),
+    );
+    assert_eq!(img.images, 1, "{}", img.text);
+    assert_eq!(img.data["full_resolution"], json!([32, 32]));
+    assert_eq!(img.data["crop_rect"], json!([0, 0, 16, 16]));
+    assert_eq!(img.data["sha256"].as_str().unwrap().len(), 64);
+    let beauty = mcp.ok(
+        "render",
+        json!({"action": "image", "job_id": job_id, "camera": "E2EP_CamA"}),
+    );
+    assert_eq!(beauty.data["sha256"], status["cells"][0]["sha256"]);
+    let which = mcp.call("render", json!({"action": "image", "job_id": job_id}));
+    assert!(
+        which.error && which.text.contains("E2EP_CamB"),
+        "{}",
+        which.text
+    );
+    let missing = mcp.call(
+        "render",
+        json!({"action": "image", "job_id": job_id, "camera": "E2EP_CamA", "pass": "normal"}),
+    );
+    assert!(
+        missing.error && missing.text.contains("available: z"),
+        "{}",
+        missing.text
+    );
+
+    let mut resume = job_args.clone();
+    resume["skip_existing"] = json!(true);
+    let again = mcp.ok("render", resume);
+    let status = wait_for_job(&mut mcp, again.data["job_id"].as_str().unwrap());
+    assert_eq!(status["state"], "succeeded", "{status}");
+    let states: Vec<&str> = status["cells"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(states, ["skipped", "skipped"], "{status}");
+    assert_eq!(status["cells"][1]["sha256"].as_str().unwrap().len(), 64);
+    mcp.ok("session", json!({"action": "close"}));
+
+    // Admission: a start needs free space where the outputs go.
+    let mut strict = Mcp::start_env(&[], &[("BMCP_MIN_FREE_GB", "1000000000")]);
+    strict.ok("session", json!({"action": "launch", "headless": true}));
+    let refused = strict.call(
+        "render",
+        json!({"action": "start", "output": dir.join("refused.png")}),
+    );
+    assert!(
+        refused.error && refused.text.contains("Refusing to start"),
+        "{}",
+        refused.text
+    );
+    strict.ok("session", json!({"action": "close"}));
+    let _ = std::fs::remove_dir_all(&dir);
 }
