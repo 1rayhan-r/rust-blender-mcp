@@ -13,7 +13,9 @@ use std::path::Path;
 
 /// Defines _bmcp_fingerprint(scene): one entry per object of the scene with
 /// its type, data, geometry hash, local transform, parent, materials,
-/// visibility, modifiers and collections. Read-only.
+/// visibility, modifiers and collections. Read-only: an object in edit mode
+/// is read as last stored and flagged "editing" (flushing its edit data would
+/// write to the mesh).
 const FINGERPRINT_PY: &str = r#"
 import bpy, hashlib, array
 
@@ -63,8 +65,6 @@ def _bmcp_fingerprint(scene):
         geometry = None
         counts = None
         if d is not None:
-            if o.mode == 'EDIT':
-                o.update_from_editmode()
             key = (type(d).__name__, d.name_full)
             if key not in cache:
                 if o.type == 'MESH':
@@ -82,6 +82,7 @@ def _bmcp_fingerprint(scene):
             hidden = None
         out[o.name_full] = {
             "type": o.type,
+            "editing": o.mode == 'EDIT',
             "data": d.name_full if d is not None else None,
             "geometry": geometry,
             "counts": counts,
@@ -264,6 +265,18 @@ pub fn diff(before: &Map<String, Value>, after: &Map<String, Value>) -> SceneDif
     out
 }
 
+/// Objects of a fingerprint that were in edit mode: their geometry is as
+/// last stored, without the edits still open.
+pub fn editing(objects: &Map<String, Value>) -> Vec<String> {
+    let mut names: Vec<String> = objects
+        .iter()
+        .filter(|(_, o)| o["editing"] == true)
+        .map(|(n, _)| n.clone())
+        .collect();
+    names.sort();
+    names
+}
+
 /// Fingerprints the scene of this Blender with FINGERPRINT_PY.
 fn fingerprint_here(py: Python<'_>, scene: &Bound<'_, PyAny>) -> PyResult<Map<String, Value>> {
     let ns = PyDict::new(py);
@@ -358,6 +371,13 @@ pub fn run(py: Python<'_>, a: &FileArgs) -> OpResult {
     if d.modified.is_empty() && d.added.is_empty() && d.removed.is_empty() {
         lines.push("No object differs.".into());
     }
+    let open = editing(&here);
+    if !open.is_empty() {
+        lines.push(format!(
+            "Note: {} in edit mode: compared as last stored, without the edits still open (leave edit mode to include them).",
+            list(&open)
+        ));
+    }
     let modified: Vec<Value> = d
         .modified
         .iter()
@@ -374,6 +394,7 @@ pub fn run(py: Python<'_>, a: &FileArgs) -> OpResult {
             "removed": d.removed,
             "modified": modified,
             "unchanged": d.unchanged,
+            "editing": open,
         })),
         ..Default::default()
     })
@@ -473,5 +494,36 @@ mod tests {
         assert_eq!(m.changed, vec!["transform", "parent"]);
         assert!(m.details[0].contains("rotated or scaled") && !m.details[0].contains("moved"));
         assert!(m.details[1].contains("none -> Rig"));
+    }
+
+    #[test]
+    fn objects_in_edit_mode_are_listed_not_flushed() {
+        let mut open = object("aa", 0.0);
+        open["editing"] = json!(true);
+        let mut closed = object("bb", 0.0);
+        closed["editing"] = json!(false);
+        let here = scene(&[("Zed", open.clone()), ("Cube", closed), ("Arm", open)]);
+        assert_eq!(editing(&here), vec!["Arm", "Zed"]);
+        // An older fingerprint without the flag names nothing.
+        assert!(editing(&scene(&[("Cube", object("aa", 0.0))])).is_empty());
+        // The flag is not a difference between the two sides.
+        let before = scene(&[("Cube", object("aa", 0.0))]);
+        let mut now = object("aa", 0.0);
+        now["editing"] = json!(true);
+        assert!(diff(&before, &scene(&[("Cube", now)])).modified.is_empty());
+    }
+
+    #[test]
+    fn the_fingerprint_never_writes() {
+        // Calling update_from_editmode would flush edit data into the mesh.
+        for write in [
+            "update_from_editmode",
+            "view_layer.update",
+            "bpy.ops",
+            "mode_set",
+            "select_set",
+        ] {
+            assert!(!FINGERPRINT_PY.contains(write), "{write}");
+        }
     }
 }
