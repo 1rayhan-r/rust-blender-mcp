@@ -1,16 +1,5 @@
 # Changelog
 
-## Unreleased
-
-### New
-
-- `material action=list` takes an `objects` filter, `offset`/`limit` paging, `detail=true` (every main input with its value, the node driving it, and the image behind it: path, colour space, missing) and `emissive=true` (only light-emitting materials, with colour and strength). Replies carry structured data.
-- `material action=repair` fixes materials as FBX and OBJ imports from other DCC applications leave them: data maps (normal, bump, roughness, gloss, metallic, opacity, AO) read as Non-Color, colour maps as sRGB, Normal Map nodes for normal maps wired straight into Normal, Bump nodes for height maps in a Normal Map node, gloss maps inverted into Roughness and unconnected opacity maps wired into Alpha. Every fix is reported; `dry_run=true` only reports.
-- `material action=manifest` writes (or returns) JSON of materials with their values, maps (absolute path, colour space, missing, UDIM tiles, nodes in between) and mapping (UV map, scale, offset, rotation), e.g. to rebuild them in another application.
-- `material action=textures` has `mode=replace` (repoint one image to a new file, keeping every link and the colour space) and `mode=reload`. The list checks UDIM sets tile by tile, including numbered files on disk that the image does not load.
-- `temperature` in kelvin on `object action=create` for lights (Blender's native light temperature) and on `material` set for the emission colour (black body, luminance 1). Created lights read back their power in W (W/m² for a sun).
-- `uv method=align` rotates UV islands so a world `direction` or an `edge` of the mesh runs along +U and reports the residual angle; objects sharing a mesh are aligned once. `uv method=audit` reports texel density (metres per UV unit: min, median, max) and, with `direction`, how far each island is off +U.
-
 ## 0.3.0
 
 ### Breaking
@@ -22,6 +11,10 @@
 
 ### New
 
+- `material` lists materials paged and filtered (`objects`, `name` glob, `emissive`; `detail=true` adds every input with its node and image) and has `repair` and `manifest`. `repair` fixes what FBX and OBJ imports from other DCC applications leave: data maps Non-Color, colour maps sRGB, Normal Map and Bump nodes (strength kept), gloss inverted into Roughness, unconnected opacity into Alpha. Roles come from file-name suffixes ("Brick_normal_4K.png"; "Metal_Plate_01.png" is not a metal map) and the sockets fed. A map behind a mix, ramp or group is never switched to Non-Color, nor is an image that something else, in or out of scope, uses as colour; both are reported. `dry_run=true` only reports, and no image is decoded. `manifest` returns, or writes to `path`, JSON of materials with values, maps (path, colour space, UDIM tiles, nodes between) and mapping; the inline reply is capped at 100 KB.
+- `material action=textures`: `mode=replace` repoints an image to a new file (refused when the file does not load), `mode=reload` skips images with unsaved edits unless `discard_changes=true`, and the list checks UDIM sets tile by tile. Sizes are shown for loaded and generated images; `detail=true` decodes the rest.
+- `temperature` in kelvin on `material` set (black-body emission at luminance 1) and on `object action=create` for lights (Blender 4.5 or newer; the reply gives the light's power).
+- `uv method=align` rotates UV islands so a world `direction` or an `edge` runs along +U and reports the residual angle. `uv method=audit` reports texel density (in metres per UV unit, by the scene's unit scale) and, with `direction`, how far each island is off +U.
 - `batch`: up to 200 calls of the scene tools in one round trip. Every step is parsed and checked (read-only mode, exec policy, script syntax) before any runs. Atomic by default: one undo step, rolled back as a whole if a step fails, with `dry_run` and `expected_revision` (a scene revision counter that `scene` and `file` report).
 - `look`: diagnostic shadings (`clay`, `face_orientation`, `material_id`, `uv_checker`), `labels`, `crop`, `clip`, and `view=compare` for the difference between two images.
 - `render action=start|status|cancel|image`: background renders from a checkpoint, with a cropped preview of the result.

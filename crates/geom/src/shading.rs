@@ -97,65 +97,91 @@ impl MapRole {
     }
 }
 
-const ROLE_TOKENS: &[(&str, MapRole)] = &[
-    ("normal", MapRole::Normal),
-    ("normals", MapRole::Normal),
-    ("normalmap", MapRole::Normal),
-    ("normalgl", MapRole::Normal),
-    ("normaldx", MapRole::Normal),
-    ("nrm", MapRole::Normal),
-    ("nor", MapRole::Normal),
-    ("nrml", MapRole::Normal),
-    ("norm", MapRole::Normal),
-    ("bump", MapRole::Bump),
-    ("bumpmap", MapRole::Bump),
-    ("height", MapRole::Bump),
-    ("heightmap", MapRole::Bump),
-    ("disp", MapRole::Bump),
-    ("displace", MapRole::Bump),
-    ("displacement", MapRole::Bump),
-    ("rough", MapRole::Roughness),
-    ("roughness", MapRole::Roughness),
-    ("rgh", MapRole::Roughness),
-    ("gloss", MapRole::Gloss),
-    ("glossiness", MapRole::Gloss),
-    ("glossy", MapRole::Gloss),
-    ("smoothness", MapRole::Gloss),
-    ("shininess", MapRole::Gloss),
-    ("metal", MapRole::Metallic),
-    ("metallic", MapRole::Metallic),
-    ("metalness", MapRole::Metallic),
-    ("opacity", MapRole::Opacity),
-    ("opac", MapRole::Opacity),
-    ("alpha", MapRole::Opacity),
-    ("transparency", MapRole::Opacity),
-    ("cutout", MapRole::Opacity),
-    ("spec", MapRole::Specular),
-    ("specular", MapRole::Specular),
-    ("refl", MapRole::Specular),
-    ("reflection", MapRole::Specular),
-    ("ao", MapRole::Occlusion),
-    ("occlusion", MapRole::Occlusion),
-    ("ambientocclusion", MapRole::Occlusion),
-    ("cavity", MapRole::Occlusion),
-    ("emission", MapRole::Emission),
-    ("emissive", MapRole::Emission),
-    ("emit", MapRole::Emission),
-    ("selfillum", MapRole::Emission),
-    ("diffuse", MapRole::Color),
-    ("diff", MapRole::Color),
-    ("albedo", MapRole::Color),
-    ("basecolor", MapRole::Color),
-    ("color", MapRole::Color),
-    ("colour", MapRole::Color),
-    ("col", MapRole::Color),
+/// Words that name a map: (word, role, certain when it is the whole name).
+/// A word that is also an everyday material word ("metal", "rough") is
+/// only believed as a suffix, after another word ("Plate_Metal").
+const ROLE_TOKENS: &[(&str, MapRole, bool)] = &[
+    ("normal", MapRole::Normal, true),
+    ("normals", MapRole::Normal, true),
+    ("normalmap", MapRole::Normal, true),
+    ("normalgl", MapRole::Normal, true),
+    ("normaldx", MapRole::Normal, true),
+    ("nrm", MapRole::Normal, false),
+    ("nor", MapRole::Normal, false),
+    ("nrml", MapRole::Normal, false),
+    ("norm", MapRole::Normal, false),
+    ("bump", MapRole::Bump, true),
+    ("bumpmap", MapRole::Bump, true),
+    ("height", MapRole::Bump, false),
+    ("heightmap", MapRole::Bump, true),
+    ("disp", MapRole::Bump, false),
+    ("displace", MapRole::Bump, false),
+    ("displacement", MapRole::Bump, true),
+    ("rough", MapRole::Roughness, false),
+    ("roughness", MapRole::Roughness, true),
+    ("rgh", MapRole::Roughness, false),
+    ("gloss", MapRole::Gloss, false),
+    ("glossiness", MapRole::Gloss, true),
+    ("glossy", MapRole::Gloss, false),
+    ("smoothness", MapRole::Gloss, true),
+    ("shininess", MapRole::Gloss, true),
+    ("metal", MapRole::Metallic, false),
+    ("metallic", MapRole::Metallic, true),
+    ("metalness", MapRole::Metallic, true),
+    ("opacity", MapRole::Opacity, true),
+    ("opac", MapRole::Opacity, false),
+    ("alpha", MapRole::Opacity, false),
+    ("transparency", MapRole::Opacity, true),
+    ("cutout", MapRole::Opacity, false),
+    ("spec", MapRole::Specular, false),
+    ("specular", MapRole::Specular, true),
+    ("refl", MapRole::Specular, false),
+    ("reflection", MapRole::Specular, true),
+    ("ao", MapRole::Occlusion, false),
+    ("occlusion", MapRole::Occlusion, true),
+    ("ambientocclusion", MapRole::Occlusion, true),
+    ("cavity", MapRole::Occlusion, false),
+    ("emission", MapRole::Emission, true),
+    ("emissive", MapRole::Emission, true),
+    ("emit", MapRole::Emission, false),
+    ("selfillum", MapRole::Emission, true),
+    ("diffuse", MapRole::Color, true),
+    ("diff", MapRole::Color, false),
+    ("albedo", MapRole::Color, true),
+    ("basecolor", MapRole::Color, true),
+    ("color", MapRole::Color, true),
+    ("colour", MapRole::Color, true),
+    ("col", MapRole::Color, false),
 ];
 
+/// A role guessed from a name, and whether the name alone is not enough.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NameRole {
+    pub role: MapRole,
+    /// The whole name is an ambiguous word ("Metal.png"): believe it only
+    /// when the image also feeds a data socket (see [`resolve_role`]).
+    pub weak: bool,
+}
+
+/// Words that follow the role in a file name and say nothing about it:
+/// numbers, resolutions ("4K"), versions ("v2"), normal map conventions.
+fn is_noise(w: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    digits(w)
+        || w.strip_suffix('k').is_some_and(digits)
+        || w.strip_prefix('v').is_some_and(digits)
+        || matches!(
+            w,
+            "gl" | "dx" | "opengl" | "directx" | "udim" | "tiled" | "map" | "tex" | "texture"
+        )
+}
+
 /// Guesses what a map holds from an image or file name such as
-/// "Brick_Normal_4K.png", "oak-gloss.jpg" or "TilesRoughness". Directories
-/// and the extension are ignored; the last recognised word wins, since the
-/// role is usually a suffix.
-pub fn map_role(name: &str) -> Option<MapRole> {
+/// "Brick_Normal_4K.png", "oak-gloss.jpg" or "TilesRoughness". Only the
+/// last meaningful word counts, as the suffix it usually is, so
+/// "Metal_Plate_01.png" and "Rough_Wood.png" name no role. Directories and
+/// the extension are ignored.
+pub fn name_role(name: &str) -> Option<NameRole> {
     let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let stem = match file.rsplit_once('.') {
         Some((s, ext))
@@ -183,20 +209,39 @@ pub fn map_role(name: &str) -> Option<MapRole> {
         if ch.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
             words.push(std::mem::take(&mut cur));
         }
-        prev_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        prev_lower = ch.is_ascii_lowercase();
         cur.push(ch.to_ascii_lowercase());
     }
     if !cur.is_empty() {
         words.push(cur);
     }
-    // "base color" and "ambient occlusion" written as two words.
-    for w in words.iter().rev() {
-        let w = w.trim_end_matches(|c: char| c.is_ascii_digit());
-        if let Some((_, role)) = ROLE_TOKENS.iter().find(|(t, _)| *t == w) {
-            return Some(*role);
-        }
+    while words.last().is_some_and(|w| is_noise(w)) {
+        words.pop();
     }
-    None
+    let last = words.last()?.trim_end_matches(|c: char| c.is_ascii_digit());
+    let (_, role, solo) = ROLE_TOKENS.iter().find(|(t, _, _)| *t == last)?;
+    Some(NameRole {
+        role: *role,
+        weak: words.len() == 1 && !solo,
+    })
+}
+
+/// The role of an image from the first of its names (file, image, label,
+/// node) that gives a firm guess, else the first that gives a weak one.
+pub fn image_role(names: &[&str]) -> Option<NameRole> {
+    let guesses: Vec<NameRole> = names.iter().filter_map(|n| name_role(n)).collect();
+    guesses
+        .iter()
+        .find(|g| !g.weak)
+        .or_else(|| guesses.first())
+        .copied()
+}
+
+/// The role to act on: a weak guess counts only when the image feeds a
+/// data socket.
+pub fn resolve_role(guess: Option<NameRole>, feeds: &[Feed]) -> Option<MapRole> {
+    let g = guess?;
+    (!g.weak || feeds.iter().any(|f| f.is_data())).then_some(g.role)
 }
 
 /// Where an image texture's Color output goes.
@@ -221,7 +266,8 @@ pub enum Feed {
 }
 
 impl Feed {
-    fn is_data(self) -> bool {
+    /// A socket that takes data, not colour: and not a node in between.
+    pub fn is_data(self) -> bool {
         !matches!(self, Feed::Color | Feed::Other)
     }
 }
@@ -275,11 +321,22 @@ pub struct ImageUse {
     pub alpha_free: bool,
 }
 
+impl ImageUse {
+    /// True when the colour-space rules need to know if the image is float:
+    /// asking Blender decodes the pixels, so only ask then.
+    pub fn needs_float(&self) -> bool {
+        matches!(self.role, Some(MapRole::Color | MapRole::Emission))
+            && self.non_color
+            && self.feeds.contains(&Feed::Color)
+            && !self.feeds.iter().any(|f| f.is_data())
+    }
+}
+
 /// The repairs one image texture node needs, in the order to apply them.
 /// The rules, made for FBX and OBJ imports from other DCC applications:
-/// - data maps (normal, bump, roughness, gloss, metallic, opacity,
-///   occlusion; or unnamed maps that only feed data inputs) become
-///   Non-Color, unless they also feed a colour input;
+/// - maps become Non-Color only when every socket they feed takes data (or
+///   they are unconnected and named as data maps); a colour input or a node
+///   in between (mix, ramp, group) leaves them alone, see [`ambiguity`];
 /// - colour maps (named diffuse, albedo, base colour, emission) read as
 ///   Non-Color become sRGB, unless they are float images or feed data;
 /// - a normal map wired straight into Normal or into a Bump node's Height,
@@ -293,12 +350,14 @@ pub fn repair_plan(u: &ImageUse) -> Vec<Fix> {
     let mut fixes = Vec::new();
     let any_color = u.feeds.contains(&Feed::Color);
     let any_data = u.feeds.iter().any(|f| f.is_data());
-    let data = match u.role.and_then(MapRole::is_data) {
-        Some(d) => Some(d),
-        None if !u.feeds.is_empty() && u.feeds.iter().all(|f| f.is_data()) => Some(true),
-        None => None,
+    let all_data = !u.feeds.is_empty() && u.feeds.iter().all(|f| f.is_data());
+    let role_data = u.role.and_then(MapRole::is_data);
+    let to_data = if all_data {
+        role_data != Some(false)
+    } else {
+        u.feeds.is_empty() && role_data == Some(true)
     };
-    if data == Some(true) && !any_color && !u.non_color {
+    if to_data && !u.non_color {
         fixes.push(Fix::NonColor);
     }
     if matches!(u.role, Some(MapRole::Color | MapRole::Emission))
@@ -327,6 +386,45 @@ pub fn repair_plan(u: &ImageUse) -> Vec<Fix> {
         _ => {}
     }
     fixes
+}
+
+/// Why a map named for one use is left as it is, when its sockets do not
+/// settle it: None when the rules had nothing to doubt.
+pub fn ambiguity(u: &ImageUse) -> Option<String> {
+    let role = u.role?;
+    let colour_role = role.is_data() == Some(false);
+    let any_color = u.feeds.contains(&Feed::Color);
+    let any_data = u.feeds.iter().any(|f| f.is_data());
+    let any_other = u.feeds.contains(&Feed::Other);
+    if role.is_data() == Some(true) && !u.non_color {
+        if any_color {
+            return Some(format!(
+                "is named as a {} map but feeds a colour input; colour space kept",
+                role.name()
+            ));
+        }
+        if any_other && !any_data {
+            return Some(format!(
+                "is named as a {} map but reaches its socket through other nodes; colour space kept",
+                role.name()
+            ));
+        }
+    }
+    if colour_role && u.non_color && !u.float {
+        if any_data {
+            return Some(format!(
+                "is named as a {} map but feeds a data input; colour space kept",
+                role.name()
+            ));
+        }
+        if any_other && !any_color {
+            return Some(format!(
+                "is named as a {} map but reaches its socket through other nodes; colour space kept",
+                role.name()
+            ));
+        }
+    }
+    None
 }
 
 /// Tile numbers of a UDIM set and the file path of each, from a path with
@@ -372,6 +470,10 @@ mod tests {
         assert_eq!(blackbody(1e6), blackbody(20000.0));
     }
 
+    fn role(name: &str) -> Option<MapRole> {
+        name_role(name).map(|r| r.role)
+    }
+
     #[test]
     fn map_roles_from_names() {
         let cases = [
@@ -390,12 +492,59 @@ mod tests {
             ("tile_AO.png", Some(MapRole::Occlusion)),
             ("lamp_emissive.png", Some(MapRole::Emission)),
             ("smooth_concrete_diffuse.png", Some(MapRole::Color)),
+            // Conventions and sizes after the role do not hide it.
+            ("Brick Wall Normal 4K.png", Some(MapRole::Normal)),
+            ("brick_normal_gl.png", Some(MapRole::Normal)),
+            ("brick_normal_map_2k_v3.png", Some(MapRole::Normal)),
+            ("Brick_diffuse_v2.png", Some(MapRole::Color)),
+            ("wall.<UDIM>.normal.png", Some(MapRole::Normal)),
+            ("Normal_Gloss.png", Some(MapRole::Gloss)),
+            ("Normal.png", Some(MapRole::Normal)),
+            ("brick_normal.001", Some(MapRole::Normal)),
+            // Colour images named like materials or objects are not maps.
+            ("Metal_Plate_01.png", None),
+            ("Rough_Wood.png", None),
+            ("Height_Tower_01.jpg", None),
+            ("Normal_Brick.png", None),
+            ("Alpha_Wolf_fur.png", None),
+            ("Disp_Floor.png", None),
+            // A directory is not part of the name.
+            ("C:/normal/maps/photo.png", None),
+            ("/rough/metal/Oak.png", None),
             ("Image Texture.001", None),
+            ("Image Texture", None),
             ("photo.png", None),
+            ("", None),
+            ("4K_01.png", None),
         ];
-        for (name, role) in cases {
-            assert_eq!(map_role(name), role, "{name}");
+        for (name, want) in cases {
+            assert_eq!(role(name), want, "{name}");
         }
+    }
+
+    #[test]
+    fn ambiguous_names_need_a_data_socket() {
+        // A name that is one everyday material word is only a hint.
+        let metal = name_role("Metal.png").unwrap();
+        assert!(metal.weak && metal.role == MapRole::Metallic);
+        assert!(name_role("Rough.png").unwrap().weak);
+        assert!(!name_role("Plate_Metal.png").unwrap().weak);
+        assert!(!name_role("Metallic.png").unwrap().weak);
+        assert_eq!(resolve_role(Some(metal), &[Feed::Color]), None);
+        assert_eq!(resolve_role(Some(metal), &[Feed::Other]), None);
+        assert_eq!(resolve_role(Some(metal), &[]), None);
+        assert_eq!(
+            resolve_role(Some(metal), &[Feed::Data]),
+            Some(MapRole::Metallic)
+        );
+        let firm = name_role("Brick_normal.png");
+        assert_eq!(resolve_role(firm, &[]), Some(MapRole::Normal));
+        // The first firm name wins over an earlier weak one.
+        let r = image_role(&["Metal.png", "Plate_Roughness.png", "Image Texture"]).unwrap();
+        assert_eq!(r.role, MapRole::Roughness);
+        let r = image_role(&["photo.png", "Rough.png"]).unwrap();
+        assert!(r.weak && r.role == MapRole::Roughness);
+        assert_eq!(image_role(&["photo.png", "Image Texture"]), None);
     }
 
     fn plan(role: Option<MapRole>, non_color: bool, feeds: &[Feed]) -> Vec<Fix> {
@@ -464,6 +613,27 @@ mod tests {
             // Specular maps are colour or data depending on the socket.
             (Some(R::Specular), false, &[Feed::Data], &[NonColor]),
             (Some(R::Specular), false, &[Feed::Color], &[]),
+            // A node in between (mix, ramp, group) never makes a map data:
+            // it may be a colour on its way to Base Color.
+            (Some(R::Metallic), false, &[Feed::Other], &[]),
+            (Some(R::Normal), false, &[Feed::Other], &[]),
+            (Some(R::Roughness), false, &[Feed::Other], &[]),
+            (Some(R::Occlusion), false, &[Feed::Other], &[]),
+            (
+                Some(R::Roughness),
+                false,
+                &[Feed::Roughness, Feed::Other],
+                &[],
+            ),
+            (Some(R::Metallic), false, &[Feed::Data, Feed::Color], &[]),
+            // Data maps of an unconnected image need a certain role.
+            (Some(R::Metallic), false, &[], &[NonColor]),
+            (None, false, &[], &[]),
+            // A colour-named map on data inputs is a conflict, not data.
+            (Some(R::Color), false, &[Feed::Roughness], &[]),
+            // Inverted once, behind an Invert node: nothing more to do.
+            (Some(R::Gloss), true, &[Feed::Other], &[]),
+            (Some(R::Gloss), true, &[], &[InvertGloss]),
         ];
         for (role, nc, feeds, want) in table {
             assert_eq!(&plan(*role, *nc, feeds), want, "{role:?} {nc} {feeds:?}");
@@ -484,6 +654,143 @@ mod tests {
             ..Default::default()
         };
         assert!(repair_plan(&exr).is_empty());
+    }
+
+    /// Applies what a repair does to an image's own state, as far as the
+    /// rules see it, so the plan can be asked again.
+    fn applied(mut u: ImageUse, fixes: &[Fix]) -> ImageUse {
+        let swap = |feeds: &mut Vec<Feed>, from: &[Feed], to: Feed| {
+            if feeds.is_empty() {
+                feeds.push(to);
+            }
+            for f in feeds.iter_mut() {
+                if from.contains(f) {
+                    *f = to;
+                }
+            }
+        };
+        for f in fixes {
+            match f {
+                Fix::NonColor => u.non_color = true,
+                Fix::Srgb => u.non_color = false,
+                Fix::NormalMapNode => swap(
+                    &mut u.feeds,
+                    &[Feed::Normal, Feed::BumpHeight],
+                    Feed::NormalMap,
+                ),
+                Fix::BumpNode => swap(
+                    &mut u.feeds,
+                    &[Feed::Normal, Feed::NormalMap],
+                    Feed::BumpHeight,
+                ),
+                Fix::InvertGloss => swap(&mut u.feeds, &[Feed::Roughness], Feed::Other),
+                Fix::LinkAlpha => swap(&mut u.feeds, &[], Feed::Alpha),
+            }
+        }
+        u
+    }
+
+    #[test]
+    fn repair_is_idempotent() {
+        use MapRole as R;
+        let roles = [
+            None,
+            Some(R::Color),
+            Some(R::Emission),
+            Some(R::Normal),
+            Some(R::Bump),
+            Some(R::Roughness),
+            Some(R::Gloss),
+            Some(R::Metallic),
+            Some(R::Opacity),
+            Some(R::Specular),
+            Some(R::Occlusion),
+        ];
+        let feeds = [
+            Feed::Color,
+            Feed::Data,
+            Feed::Normal,
+            Feed::NormalMap,
+            Feed::BumpHeight,
+            Feed::Roughness,
+            Feed::Alpha,
+            Feed::Other,
+        ];
+        let mut sets: Vec<Vec<Feed>> = vec![vec![]];
+        for a in feeds {
+            sets.push(vec![a]);
+            for b in feeds {
+                sets.push(vec![a, b]);
+            }
+        }
+        for role in roles {
+            for nc in [false, true] {
+                for set in &sets {
+                    let u = ImageUse {
+                        role,
+                        non_color: nc,
+                        feeds: set.clone(),
+                        normal_free: true,
+                        roughness_free: true,
+                        alpha_free: true,
+                        ..Default::default()
+                    };
+                    let first = repair_plan(&u);
+                    // A real repair fills the socket it wires into.
+                    let mut after = applied(u, &first);
+                    after.normal_free = false;
+                    after.roughness_free = false;
+                    after.alpha_free = false;
+                    assert_eq!(
+                        repair_plan(&after),
+                        vec![],
+                        "{role:?} non_color={nc} feeds={set:?} after {first:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn doubts_are_reported_not_acted_on() {
+        use MapRole as R;
+        let doubt = |role, nc, feeds: &[Feed]| {
+            let u = ImageUse {
+                role: Some(role),
+                non_color: nc,
+                feeds: feeds.to_vec(),
+                ..Default::default()
+            };
+            assert!(repair_plan(&u).is_empty(), "{role:?} {feeds:?}");
+            ambiguity(&u)
+        };
+        let m = doubt(R::Metallic, false, &[Feed::Other]).unwrap();
+        assert!(m.contains("metallic") && m.contains("other nodes"), "{m}");
+        let n = doubt(R::Normal, false, &[Feed::Color]).unwrap();
+        assert!(n.contains("colour input"), "{n}");
+        let c = doubt(R::Color, true, &[Feed::Roughness]).unwrap();
+        assert!(c.contains("data input"), "{c}");
+        assert!(doubt(R::Color, true, &[Feed::Other]).is_some());
+        // Nothing to doubt: already right, or nothing named.
+        assert!(ambiguity(&ImageUse::default()).is_none());
+        assert!(doubt(R::Metallic, true, &[Feed::Other]).is_none());
+        assert!(doubt(R::Color, false, &[Feed::Other]).is_none());
+    }
+
+    #[test]
+    fn float_is_only_asked_when_it_matters() {
+        let u = |role, nc, feeds: &[Feed]| ImageUse {
+            role,
+            non_color: nc,
+            feeds: feeds.to_vec(),
+            ..Default::default()
+        };
+        assert!(u(Some(MapRole::Color), true, &[Feed::Color]).needs_float());
+        assert!(!u(Some(MapRole::Color), false, &[Feed::Color]).needs_float());
+        assert!(!u(Some(MapRole::Color), true, &[Feed::Other]).needs_float());
+        assert!(!u(Some(MapRole::Normal), true, &[Feed::Color]).needs_float());
+        assert!(!u(None, true, &[Feed::Color]).needs_float());
+        assert!(!u(Some(MapRole::Color), true, &[Feed::Color, Feed::Data]).needs_float());
     }
 
     #[test]

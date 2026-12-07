@@ -391,6 +391,10 @@ fn audit(py: Python<'_>, a: &UvArgs) -> OpResult {
     if objs.is_empty() {
         return Ok(Reply::text("No mesh objects to audit."));
     }
+    if a.edge.is_some() {
+        one_mesh_for_edge(objs.len())?;
+    }
+    let (unit_scale, unit_label) = world_unit(py)?;
     let mut lines = Vec::new();
     let mut report = Vec::new();
     let mut problems = 0usize;
@@ -482,7 +486,17 @@ fn audit(py: Python<'_>, a: &UvArgs) -> OpResult {
         }
         if data.uv.is_some() {
             let co = world_points(o, &data.co)?;
-            texel_and_direction(a, o, &data, &co, &mut entry, &mut issues, lines.last_mut())?;
+            let unit = (unit_scale, unit_label);
+            texel_and_direction(
+                a,
+                o,
+                &data,
+                &co,
+                unit,
+                &mut entry,
+                &mut issues,
+                lines.last_mut(),
+            )?;
         }
         entry.insert("has_custom_normals".into(), json!(has_custom));
         if let Some((smooth, flat)) = corners {
@@ -557,25 +571,52 @@ fn deg(r: f64) -> f64 {
     (r.to_degrees() * 1000.0).round() / 1000.0
 }
 
+/// An edge is two vertex indices of one mesh.
+fn one_mesh_for_edge(n: usize) -> Result<(), OpErr> {
+    if n == 1 {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "edge holds vertex indices of one mesh, but {n} objects match; give one object or use direction"
+    )))
+}
+
+/// World units in metres, and how the density in them is called: the scene's
+/// unit scale, or Blender units when the scene has no unit system.
+fn world_unit(py: Python<'_>) -> Result<(f64, &'static str), OpErr> {
+    let units = bpy(py)?.path("context.scene.unit_settings")?;
+    let scale = units.f("scale_length")?;
+    Ok(
+        if units.string("system")? == "NONE" || !(scale.is_finite() && scale > 0.0) {
+            (1.0, "units per UV unit")
+        } else {
+            (scale, "m per UV unit")
+        },
+    )
+}
+
 /// Texel density and, with a direction, island orientation for audit.
+#[allow(clippy::too_many_arguments)]
 fn texel_and_direction(
     a: &UvArgs,
     o: &Obj<'_>,
     data: &bmcp_geom::MeshData,
     co: &[[f64; 3]],
+    (scale, label): (f64, &str),
     entry: &mut Map<String, Value>,
     issues: &mut Vec<String>,
     line: Option<&mut String>,
 ) -> Result<(), OpErr> {
     let mut said = Vec::new();
     if let Some((lo, mid, hi)) = spread(&texel_density(data, co)) {
+        let (lo, mid, hi) = (lo * scale, mid * scale, hi * scale);
         let r = |v: f64| (v * 1e6).round() / 1e6;
         entry.insert(
             "texel_density".into(),
-            json!({"min": r(lo), "median": r(mid), "max": r(hi), "unit": "m per UV unit"}),
+            json!({"min": r(lo), "median": r(mid), "max": r(hi), "unit": label}),
         );
         said.push(format!(
-            "{} m per UV unit (min {}, max {})",
+            "{} {label} (min {}, max {})",
             num(mid),
             num(lo),
             num(hi)
@@ -636,11 +677,8 @@ fn align(py: Python<'_>, a: &UvArgs) -> OpResult {
     }
     object_mode(py)?;
     let objs = lookup::meshes(py, &a.objects)?;
-    if a.edge.is_some() && objs.len() != 1 {
-        return Err(invalid(format!(
-            "edge holds vertex indices of one mesh, but {} objects match; give one object or use direction",
-            objs.len()
-        )));
+    if a.edge.is_some() {
+        one_mesh_for_edge(objs.len())?;
     }
     let mut lines = Vec::new();
     let mut report = Vec::new();

@@ -652,9 +652,28 @@ fn udim_check(abspath: &str, tiles: &[u32]) -> Value {
     json!({"tiles": tiles, "missing_tiles": missing, "unloaded_tiles": unloaded})
 }
 
-pub(crate) fn image_info(py: Python<'_>, image: &Obj<'_>) -> PyResult<Value> {
-    let size: Vec<i64> = image.g("size")?.extract().unwrap_or_default();
+/// Size of an image in pixels. Loaded images and generated ones give theirs
+/// for free; any other is decoded only when `read` is set, else None.
+fn image_size(image: &Obj<'_>, source: &str, read: bool) -> Option<Vec<i64>> {
+    if read || image.b("has_data").unwrap_or(false) {
+        return image.g("size").ok()?.extract().ok();
+    }
+    (source == "GENERATED")
+        .then(|| {
+            Some(vec![
+                image.i("generated_width").ok()?,
+                image.i("generated_height").ok()?,
+            ])
+        })
+        .flatten()
+}
+
+/// What list, manifest and textures say about an image. Pixels that are
+/// not loaded stay unread unless `read_size` asks: a 8K PNG takes 0.4 s to
+/// decode.
+pub(crate) fn image_info(py: Python<'_>, image: &Obj<'_>, read_size: bool) -> PyResult<Value> {
     let source = image.string("source")?;
+    let size = image_size(image, &source, read_size);
     let filepath = image.string("filepath")?;
     let packed = image.opt("packed_file")?.is_some();
     let abspath: String = if filepath.is_empty() {
@@ -668,6 +687,8 @@ pub(crate) fn image_info(py: Python<'_>, image: &Obj<'_>) -> PyResult<Value> {
             )?
             .extract()?
     };
+    // A UDIM set made in Blender has no file to be missing.
+    let generated = source == "TILED" && filepath.is_empty() && !packed;
     let udim = if source == "TILED" {
         let tiles: Vec<u32> = image
             .g("tiles")?
@@ -675,13 +696,18 @@ pub(crate) fn image_info(py: Python<'_>, image: &Obj<'_>) -> PyResult<Value> {
             .iter()
             .filter_map(|t| t.i("number").ok().map(|n| n as u32))
             .collect();
-        Some(udim_check(&abspath, &tiles))
+        Some(if generated {
+            json!({"tiles": tiles, "missing_tiles": [], "unloaded_tiles": [], "generated": true})
+        } else {
+            udim_check(&abspath, &tiles)
+        })
     } else {
         None
     };
     let missing = match &udim {
         Some(u) => {
             !packed
+                && !generated
                 && (abspath.is_empty()
                     || u["missing_tiles"].as_array().is_some_and(|m| !m.is_empty()))
         }
@@ -803,7 +829,23 @@ fn replace_file(
     image
         .path("colorspace_settings")?
         .setattr("name", wanted.as_str())?;
+    // Blender reports a file it cannot decode as an image of 0 x 0 pixels.
     let size: Vec<i64> = image.g("size")?.extract().unwrap_or_default();
+    if size.len() < 2 || size[0] <= 0 || size[1] <= 0 {
+        let _ = image.setattr("filepath", old.as_str());
+        let _ = image.call_method0("reload");
+        let _ = image
+            .path("colorspace_settings")
+            .and_then(|c| c.setattr("name", space.as_str()));
+        return Err(invalid(format!(
+            "{abs} did not load as an image (corrupt or not a supported format); '{name}' keeps {}",
+            if old.is_empty() {
+                "its tiles"
+            } else {
+                old.as_str()
+            }
+        )));
+    }
     Ok(json!({
         "image": name,
         "old": old,
@@ -845,6 +887,7 @@ fn textures(py: Python<'_>, a: &MaterialArgs) -> OpResult {
     }
     let mut changed = Vec::new();
     let mut failed = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
     let mut replaced: Option<Value> = None;
     match mode {
         "pack" => {
@@ -892,10 +935,15 @@ fn textures(py: Python<'_>, a: &MaterialArgs) -> OpResult {
         "reload" => {
             for image in &images {
                 let name = image.string("name")?;
-                if !matches!(
-                    image.string("source")?.as_str(),
-                    "FILE" | "TILED" | "SEQUENCE" | "MOVIE"
-                ) {
+                let source = image.string("source")?;
+                let on_disk = matches!(source.as_str(), "FILE" | "TILED" | "SEQUENCE" | "MOVIE")
+                    && !image.string("filepath")?.is_empty();
+                if !on_disk {
+                    continue;
+                }
+                // Reloading throws away edits that were never saved.
+                if image.b("is_dirty").unwrap_or(false) && !a.discard_changes {
+                    skipped.push(name);
                     continue;
                 }
                 match image.call_method0("reload") {
@@ -906,19 +954,21 @@ fn textures(py: Python<'_>, a: &MaterialArgs) -> OpResult {
         }
         _ => {}
     }
+    let read_size = a.detail || mode == "replace";
     let infos: Vec<Value> = images
         .iter()
-        .map(|i| image_info(py, i))
+        .map(|i| image_info(py, i, read_size))
         .collect::<PyResult<_>>()?;
+    let unread = infos.iter().filter(|i| i["size"].is_null()).count();
     let mut lines = Vec::new();
     for info in infos.iter().take(200) {
         let size = &info["size"];
-        let mut parts = vec![
-            info["name"].as_str().unwrap_or_default().to_string(),
-            format!("{}x{}", size[0], size[1]),
-            info["source"].as_str().unwrap_or_default().to_lowercase(),
-            info["colorspace"].as_str().unwrap_or_default().to_string(),
-        ];
+        let mut parts = vec![info["name"].as_str().unwrap_or_default().to_string()];
+        if !size.is_null() {
+            parts.push(format!("{}x{}", size[0], size[1]));
+        }
+        parts.push(info["source"].as_str().unwrap_or_default().to_lowercase());
+        parts.push(info["colorspace"].as_str().unwrap_or_default().to_string());
         if info["packed"] == true {
             parts.push("packed".into());
         }
@@ -977,10 +1027,24 @@ fn textures(py: Python<'_>, a: &MaterialArgs) -> OpResult {
     if !failed.is_empty() {
         text.push_str(&format!("\nFailed: {}", failed.join("; ")));
     }
+    if !skipped.is_empty() {
+        text.push_str(&format!(
+            "\nSkipped, unsaved edits (discard_changes=true reloads them): {}",
+            skipped.join(", ")
+        ));
+    }
+    if unread > 0 && mode == "list" {
+        text.push_str(&format!(
+            "\nSize shown for loaded or generated images only; detail=true reads {unread} more (decodes them)."
+        ));
+    }
     let mut data = json!({"images": infos});
     if mode != "list" {
         data["changed"] = json!(changed);
         data["failed"] = json!(failed);
+    }
+    if mode == "reload" {
+        data["skipped"] = json!(skipped);
     }
     if let Some(r) = replaced {
         data["replaced"] = r;

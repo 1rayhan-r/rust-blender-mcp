@@ -477,6 +477,12 @@ fn create(py: Python<'_>, a: &ObjectArgs) -> OpResult {
     }
     if let Some(t) = a.temperature {
         let light = o.g("data")?;
+        if !light.hasattr("use_temperature")? || !light.hasattr("temperature")? {
+            return Err(invalid(format!(
+                "light temperature needs Blender 4.5 or newer; this is Blender {}. Set the light's color instead",
+                bpy.path("app.version_string")?.extract::<String>()?
+            )));
+        }
         light.setattr("use_temperature", true)?;
         light.setattr("temperature", t)?;
     }

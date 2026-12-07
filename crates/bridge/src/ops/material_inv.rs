@@ -6,7 +6,7 @@ use crate::lookup;
 use crate::ops::material::{find_node, image_info};
 use crate::px::{Obj, Px, bpy, num};
 use crate::rna::floats;
-use bmcp_geom::{Feed, Fix, ImageUse, MapRole, map_role, repair_plan};
+use bmcp_geom::{Feed, Fix, ImageUse, NameRole, ambiguity, image_role, repair_plan, resolve_role};
 use bmcp_proto::{MaterialArgs, Reply};
 use pyo3::prelude::*;
 use serde_json::{Map, Value, json};
@@ -276,7 +276,7 @@ fn input_detail(py: Python<'_>, sock: &Obj<'_>) -> PyResult<Value> {
         if let Some(node) = image
             && let Some(img) = node.opt("image")?
         {
-            let info = image_info(py, &img)?;
+            let info = image_info(py, &img, false)?;
             out.insert("image".into(), info["name"].clone());
             out.insert("path".into(), info["abspath"].clone());
             out.insert("colorspace".into(), info["colorspace"].clone());
@@ -340,25 +340,40 @@ fn tree_of<'py>(m: &Obj<'py>) -> PyResult<Option<Obj<'py>>> {
 
 /// action=list: the materials in scope, paged, with optional per-input
 /// detail and an emissive-only filter.
+/// A material read for list: node tree, Principled BSDF and emission.
+type Read<'py> = (Obj<'py>, Option<Obj<'py>>, Option<Obj<'py>>, Option<Value>);
+
+fn read_material(m: Obj<'_>) -> PyResult<Read<'_>> {
+    let tree = tree_of(&m)?;
+    let bsdf = match &tree {
+        Some(t) => principled(t)?,
+        None => None,
+    };
+    let emits = match &tree {
+        Some(t) => emission(t, bsdf.as_ref())?,
+        None => None,
+    };
+    Ok((m, tree, bsdf, emits))
+}
+
 pub fn list(py: Python<'_>, a: &MaterialArgs) -> OpResult {
     let users = users(py)?;
-    let mut picked = Vec::new();
-    for m in scope(py, a)? {
-        let tree = tree_of(&m)?;
-        let bsdf = match &tree {
-            Some(t) => principled(t)?,
-            None => None,
-        };
-        let emits = match &tree {
-            Some(t) => emission(t, bsdf.as_ref())?,
-            None => None,
-        };
-        if a.emissive && emits.is_none() {
-            continue;
+    let scoped = scope(py, a)?;
+    // Only the filter by emission needs every material read; otherwise the
+    // page is cut first and only its materials are read.
+    let (rows, scoped): (Vec<Read<'_>>, Vec<Obj<'_>>) = if a.emissive {
+        let mut rows = Vec::new();
+        for m in scoped {
+            let row = read_material(m)?;
+            if row.3.is_some() {
+                rows.push(row);
+            }
         }
-        picked.push((m, tree, bsdf, emits));
-    }
-    let total = picked.len();
+        (rows, Vec::new())
+    } else {
+        (Vec::new(), scoped)
+    };
+    let total = if a.emissive { rows.len() } else { scoped.len() };
     if total == 0 {
         let what = if a.emissive {
             "No emissive materials"
@@ -380,9 +395,19 @@ pub fn list(py: Python<'_>, a: &MaterialArgs) -> OpResult {
         )));
     }
     let end = (offset + limit).min(total);
+    let picked: Vec<Read<'_>> = if a.emissive {
+        rows.into_iter().skip(offset).take(end - offset).collect()
+    } else {
+        scoped
+            .into_iter()
+            .skip(offset)
+            .take(end - offset)
+            .map(read_material)
+            .collect::<PyResult<_>>()?
+    };
     let mut lines = Vec::new();
     let mut entries = Vec::new();
-    for (m, tree, bsdf, emits) in &picked[offset..end] {
+    for (m, tree, bsdf, emits) in &picked {
         let name = m.string("name")?;
         let mut parts = summary(bsdf.as_ref())?;
         if let Some(e) = emits {
@@ -461,7 +486,7 @@ pub fn list(py: Python<'_>, a: &MaterialArgs) -> OpResult {
                         continue;
                     }
                     let Some(img) = n.opt("image")? else { continue };
-                    let info = image_info(py, &img)?;
+                    let info = image_info(py, &img, false)?;
                     let target = downstream(&n)?;
                     inputs.push(json!({
                         "input": target.as_ref().map(|t| format!("{}: {}", t.1, t.0)),
@@ -524,18 +549,26 @@ fn feed_of(link: &Obj<'_>) -> PyResult<Feed> {
     })
 }
 
-/// Role of an image texture node from its file, image and node names.
-fn role_of(node: &Obj<'_>, image: &Obj<'_>) -> Option<MapRole> {
-    let file = image.string("filepath").unwrap_or_default();
-    [
-        file,
+/// Role of an image texture node guessed from its file, image and node
+/// names; weak guesses still need the sockets it feeds to confirm them.
+fn role_guess(node: &Obj<'_>, image: &Obj<'_>) -> Option<NameRole> {
+    let names = [
+        image.string("filepath").unwrap_or_default(),
         image.string("name").unwrap_or_default(),
         node.string("label").unwrap_or_default(),
         node.string("name").unwrap_or_default(),
-    ]
-    .iter()
-    .filter(|s| !s.is_empty())
-    .find_map(|s| map_role(s))
+    ];
+    let names: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .collect();
+    image_role(&names)
+}
+
+/// What every link from an image's Color output feeds.
+fn feeds_of(node: &Obj<'_>) -> PyResult<Vec<Feed>> {
+    color_links(node)?.iter().map(feed_of).collect()
 }
 
 fn color_links<'py>(node: &Obj<'py>) -> PyResult<Vec<Obj<'py>>> {
@@ -550,30 +583,75 @@ fn add_node<'py>(tree: &Obj<'py>, near: &Obj<'py>, kind: &str) -> PyResult<Obj<'
     Ok(n)
 }
 
-/// Replaces the converter nodes of type `old` that only this image feeds
-/// with one new node of type `new`: the new node takes the image on
-/// `input` and drives, from `output`, every socket the old ones drove plus
-/// the image's direct links into `direct` sockets. Returns the new node's
-/// name and the number of sockets it drives.
-#[allow(clippy::too_many_arguments)]
-fn swap_converter(
-    tree: &Obj<'_>,
-    image_node: &Obj<'_>,
+/// The converter node a swap replaces and the one that takes its place.
+struct Swap<'a> {
+    old: &'a str,
+    old_input: &'a str,
+    new: &'a str,
+    input: &'a str,
+    output: &'a str,
+}
+
+/// What a swap did.
+enum Swapped {
+    /// The new node's name and the number of sockets it drives.
+    Made(String, usize),
+    /// Nothing to connect.
+    Nothing,
+    /// The old node holds settings the new one cannot keep.
+    Kept(&'static str),
+}
+
+/// The old converter's settings that the new node cannot hold, if any: a
+/// Bump node's Distance and Invert have no Normal Map equivalent.
+fn unkept(old: &Obj<'_>, swap: &Swap<'_>) -> PyResult<Option<&'static str>> {
+    if swap.old != "ShaderNodeBump" {
+        return Ok(None);
+    }
+    let distance = old.g("inputs")?.get_item("Distance")?;
+    let set = old.b("invert")?
+        || distance.b("is_linked")?
+        || (distance.f("default_value")? - 1.0).abs() > 1e-6;
+    Ok(set
+        .then_some("its Bump node has Distance or Invert set, which a Normal Map node cannot keep"))
+}
+
+/// Copies the Strength value of a replaced node to its successor.
+fn keep_strength(old: &Obj<'_>, new: &Obj<'_>) -> PyResult<()> {
+    let (Ok(from), Ok(to)) = (
+        old.g("inputs")?.get_item("Strength"),
+        new.g("inputs")?.get_item("Strength"),
+    ) else {
+        return Ok(());
+    };
+    if !from.b("is_linked")? {
+        to.setattr("default_value", from.g("default_value")?)?;
+    }
+    Ok(())
+}
+
+/// Replaces the converter nodes of type `swap.old` that only this image
+/// feeds with one new node: it takes the image on `swap.input` and drives,
+/// from `swap.output`, every socket the old ones drove plus the image's
+/// direct links into `direct` sockets and the `extra` socket. The strength
+/// of the old node carries over. With `dry` it changes nothing and says what
+/// it would do.
+fn swap_converter<'py>(
+    tree: &Obj<'py>,
+    image_node: &Obj<'py>,
     direct: &dyn Fn(&Obj<'_>) -> PyResult<bool>,
-    old: &str,
-    old_input: &str,
-    new: &str,
-    input: &str,
-    output: &str,
-    extra: Option<Obj<'_>>,
-) -> PyResult<Option<(String, usize)>> {
+    swap: &Swap<'_>,
+    extra: Option<Obj<'py>>,
+    dry: bool,
+) -> PyResult<Swapped> {
     let links = tree.g("links")?;
-    let mut targets: Vec<Obj<'_>> = Vec::new();
+    let mut targets: Vec<Obj<'py>> = Vec::new();
     let mut doomed = Vec::new();
+    let mut kept = None;
     for link in color_links(image_node)? {
         let to = link.g("to_node")?;
         let sock = link.g("to_socket")?;
-        if to.string("bl_idname")? == old && sock.string("name")? == old_input {
+        if to.string("bl_idname")? == swap.old && sock.string("name")? == swap.old_input {
             // Only converters fed by nothing else are replaced.
             let others = to
                 .g("inputs")?
@@ -582,6 +660,10 @@ fn swap_converter(
                 .filter(|i| i.b("is_linked").unwrap_or(false))
                 .count();
             if others != 1 {
+                continue;
+            }
+            if let Some(why) = unkept(&to, swap)? {
+                kept = Some(why);
                 continue;
             }
             for out in to.g("outputs")?.each()? {
@@ -598,51 +680,99 @@ fn swap_converter(
         targets.push(s);
     }
     if targets.is_empty() {
-        return Ok(None);
+        return Ok(kept.map_or(Swapped::Nothing, Swapped::Kept));
     }
-    let node = add_node(tree, image_node, new)?;
+    if dry {
+        return Ok(Swapped::Made(String::new(), targets.len()));
+    }
+    let node = add_node(tree, image_node, swap.new)?;
     links.call_method1(
         "new",
         (
             image_node.g("outputs")?.get_item("Color")?,
-            node.g("inputs")?.get_item(input)?,
+            node.g("inputs")?.get_item(swap.input)?,
         ),
     )?;
-    let out = node.g("outputs")?.get_item(output)?;
+    let out = node.g("outputs")?.get_item(swap.output)?;
     for t in &targets {
         links.call_method1("new", (&out, t))?;
+    }
+    if let Some(first) = doomed.first() {
+        keep_strength(first, &node)?;
     }
     let nodes = tree.g("nodes")?;
     for d in doomed {
         nodes.call_method1("remove", (d,))?;
     }
-    Ok(Some((node.string("name")?, targets.len())))
+    Ok(Swapped::Made(node.string("name")?, targets.len()))
+}
+
+/// Unique key of an image: its name, with the library it comes from.
+fn image_key(img: &Obj<'_>) -> PyResult<String> {
+    img.string("name_full").or_else(|_| img.string("name"))
+}
+
+/// How an image is used elsewhere in the file.
+#[derive(Default, Clone, Copy)]
+struct Seen {
+    /// Feeds a colour input.
+    color: bool,
+    /// Feeds a data input.
+    data: bool,
+    /// Feeds a node in between, so no telling.
+    other: bool,
+}
+
+/// Records how the image textures of a node tree are used.
+fn scan_images(tree: &Obj<'_>, seen: &mut HashMap<String, Seen>) -> PyResult<()> {
+    for n in tree.g("nodes")?.each()? {
+        if n.string("bl_idname")? != "ShaderNodeTexImage" {
+            continue;
+        }
+        let Some(img) = n.opt("image")? else { continue };
+        let entry = seen.entry(image_key(&img)?).or_default();
+        for f in feeds_of(&n)? {
+            match f {
+                Feed::Color => entry.color = true,
+                Feed::Other => entry.other = true,
+                _ => entry.data = true,
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether an image holds float pixels, without decoding it: Blender only
+/// says so after loading the pixels, so a file that is not loaded is judged
+/// by its format (EXR and HDR hold float).
+fn is_float_image(img: &Obj<'_>) -> bool {
+    if img.b("has_data").unwrap_or(false) {
+        return img.b("is_float").unwrap_or(false);
+    }
+    if img.string("source").is_ok_and(|s| s == "GENERATED") {
+        return img.b("use_generated_float").unwrap_or(false);
+    }
+    let path = img.string("filepath").unwrap_or_default().to_lowercase();
+    path.ends_with(".exr") || path.ends_with(".hdr")
 }
 
 /// action=repair: applies (or with dry_run lists) the repair rules of
 /// [`bmcp_geom::repair_plan`] to every image texture of the materials in
-/// scope.
+/// scope. It never decodes an image.
 pub fn repair(py: Python<'_>, a: &MaterialArgs) -> OpResult {
     let materials = scope(py, a)?;
-    // First pass: how every image is used across the materials in scope,
-    // so one material cannot flip the colour space another one relies on.
-    let mut used_as: HashMap<String, (bool, bool)> = HashMap::new();
-    for m in &materials {
-        let Some(tree) = tree_of(m)? else { continue };
-        for n in tree.g("nodes")?.each()? {
-            if n.string("bl_idname")? != "ShaderNodeTexImage" {
-                continue;
-            }
-            let Some(img) = n.opt("image")? else { continue };
-            let entry = used_as.entry(img.string("name")?).or_default();
-            for l in color_links(&n)? {
-                match feed_of(&l)? {
-                    Feed::Color => entry.0 = true,
-                    Feed::Other => {}
-                    _ => entry.1 = true,
-                }
-            }
+    // First pass: how every image is used anywhere in the file, in scope or
+    // not, so repairing one material cannot flip a colour space that
+    // another one (or a node group) relies on.
+    let mut used_as: HashMap<String, Seen> = HashMap::new();
+    let data = bpy(py)?.g("data")?;
+    for m in data.g("materials")?.each()? {
+        if let Some(tree) = tree_of(&m)? {
+            scan_images(&tree, &mut used_as)?;
         }
+    }
+    for g in data.g("node_groups")?.each()? {
+        scan_images(&g, &mut used_as)?;
     }
     let mut fixes: Vec<Value> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
@@ -674,40 +804,52 @@ pub fn repair(py: Python<'_>, a: &MaterialArgs) -> OpResult {
             };
             checked += 1;
             let img_name = img.string("name")?;
+            let img_key = image_key(&img)?;
             let node_name = node.string("name")?;
-            let feeds: Vec<Feed> = color_links(&node)?
-                .iter()
-                .map(feed_of)
-                .collect::<PyResult<_>>()?;
-            let role = role_of(&node, &img);
+            let feeds = feeds_of(&node)?;
+            let role = resolve_role(role_guess(&node, &img), &feeds);
             let space: String = img.path("colorspace_settings.name")?.extract()?;
-            let usage = ImageUse {
+            let mut usage = ImageUse {
                 role,
                 non_color: space == "Non-Color",
-                float: img.b("is_float").unwrap_or(false),
+                float: false,
                 feeds,
                 normal_free: free("Normal") && !claimed.contains("Normal"),
                 roughness_free: free("Roughness") && !claimed.contains("Roughness"),
                 alpha_free: free("Alpha") && !claimed.contains("Alpha"),
             };
+            if usage.needs_float() {
+                usage.float = is_float_image(&img);
+            }
+            if let Some(why) = ambiguity(&usage) {
+                let note = format!("{mat}: {node_name} (image {img_name}) {why}");
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+            }
             for fix in repair_plan(&usage) {
                 let mut detail = String::new();
                 let mut node_made: Option<String> = None;
                 match fix {
                     Fix::NonColor | Fix::Srgb => {
+                        let seen = used_as.get(&img_key).copied().unwrap_or_default();
                         let (target, clash) = if fix == Fix::NonColor {
-                            ("Non-Color", used_as.get(&img_name).is_some_and(|u| u.0))
+                            ("Non-Color", seen.color || seen.other)
                         } else {
-                            ("sRGB", used_as.get(&img_name).is_some_and(|u| u.1))
+                            ("sRGB", seen.data)
                         };
                         if clash {
                             notes.push(format!(
-                                "{mat}: image {img_name} kept {space}: another material uses it as {}",
-                                if fix == Fix::NonColor { "colour" } else { "data" }
+                                "{mat}: image {img_name} kept {space}: it is also used {}",
+                                if fix == Fix::NonColor {
+                                    "as colour or behind other nodes"
+                                } else {
+                                    "as data"
+                                }
                             ));
                             continue;
                         }
-                        if !spaced.insert(img_name.clone()) {
+                        if !spaced.insert(img_key.clone()) {
                             continue;
                         }
                         if !a.dry_run {
@@ -724,61 +866,60 @@ pub fn repair(py: Python<'_>, a: &MaterialArgs) -> OpResult {
                         } else {
                             None
                         };
-                        if a.dry_run {
-                            detail = "would add a Normal Map node".into();
-                        } else {
-                            let direct = |l: &Obj<'_>| Ok(feed_of(l)? == Feed::Normal);
-                            match swap_converter(
-                                &tree,
-                                &node,
-                                &direct,
-                                "ShaderNodeBump",
-                                "Height",
-                                "ShaderNodeNormalMap",
-                                "Color",
-                                "Normal",
-                                extra,
-                            )? {
-                                Some((made, n)) => {
-                                    detail = format!("{made} drives {n} input(s)");
-                                    node_made = Some(made);
-                                }
-                                None => {
-                                    notes.push(format!("{mat}: {node_name} left alone: the Bump node it feeds takes other inputs too"));
-                                    continue;
-                                }
+                        let direct = |l: &Obj<'_>| Ok(feed_of(l)? == Feed::Normal);
+                        let swap = Swap {
+                            old: "ShaderNodeBump",
+                            old_input: "Height",
+                            new: "ShaderNodeNormalMap",
+                            input: "Color",
+                            output: "Normal",
+                        };
+                        match swap_converter(&tree, &node, &direct, &swap, extra, a.dry_run)? {
+                            Swapped::Made(_, n) if a.dry_run => {
+                                detail =
+                                    format!("would add a Normal Map node driving {n} input(s)");
+                            }
+                            Swapped::Made(made, n) => {
+                                detail = format!("{made} drives {n} input(s)");
+                                node_made = Some(made);
+                            }
+                            Swapped::Nothing => {
+                                notes.push(format!("{mat}: {node_name} left alone: the Bump node it feeds takes other inputs too"));
+                                continue;
+                            }
+                            Swapped::Kept(why) => {
+                                notes.push(format!("{mat}: {node_name} left alone: {why}"));
+                                continue;
                             }
                         }
                     }
                     Fix::BumpNode => {
-                        if a.dry_run {
-                            detail = "would add a Bump node (Distance 0.02)".into();
-                        } else {
-                            let direct = |l: &Obj<'_>| Ok(feed_of(l)? == Feed::Normal);
-                            match swap_converter(
-                                &tree,
-                                &node,
-                                &direct,
-                                "ShaderNodeNormalMap",
-                                "Color",
-                                "ShaderNodeBump",
-                                "Height",
-                                "Normal",
-                                None,
-                            )? {
-                                Some((made, n)) => {
-                                    // A 0-1 height map gives 2 cm of relief.
-                                    let bump = tree.g("nodes")?.get_item(made.as_str())?;
-                                    bump.g("inputs")?
-                                        .get_item("Distance")?
-                                        .setattr("default_value", 0.02)?;
-                                    detail = format!("{made} (Distance 0.02) drives {n} input(s)");
-                                    node_made = Some(made);
-                                }
-                                None => {
-                                    notes.push(format!("{mat}: {node_name} left alone: the Normal Map node it feeds takes other inputs too"));
-                                    continue;
-                                }
+                        let direct = |l: &Obj<'_>| Ok(feed_of(l)? == Feed::Normal);
+                        let swap = Swap {
+                            old: "ShaderNodeNormalMap",
+                            old_input: "Color",
+                            new: "ShaderNodeBump",
+                            input: "Height",
+                            output: "Normal",
+                        };
+                        match swap_converter(&tree, &node, &direct, &swap, None, a.dry_run)? {
+                            Swapped::Made(_, n) if a.dry_run => {
+                                detail = format!(
+                                    "would add a Bump node (Distance 0.02) driving {n} input(s)"
+                                );
+                            }
+                            Swapped::Made(made, n) => {
+                                // A 0-1 height map gives 2 cm of relief.
+                                let bump = tree.g("nodes")?.get_item(made.as_str())?;
+                                bump.g("inputs")?
+                                    .get_item("Distance")?
+                                    .setattr("default_value", 0.02)?;
+                                detail = format!("{made} (Distance 0.02) drives {n} input(s)");
+                                node_made = Some(made);
+                            }
+                            Swapped::Nothing | Swapped::Kept(_) => {
+                                notes.push(format!("{mat}: {node_name} left alone: the Normal Map node it feeds takes other inputs too"));
+                                continue;
                             }
                         }
                     }
@@ -791,25 +932,24 @@ pub fn repair(py: Python<'_>, a: &MaterialArgs) -> OpResult {
                         } else {
                             None
                         };
-                        if a.dry_run {
-                            detail = "would invert it into Roughness".into();
-                        } else {
-                            let direct = |l: &Obj<'_>| Ok(feed_of(l)? == Feed::Roughness);
-                            // No converter to replace: "" never matches.
-                            if let Some((made, n)) = swap_converter(
-                                &tree,
-                                &node,
-                                &direct,
-                                "",
-                                "",
-                                "ShaderNodeInvert",
-                                "Color",
-                                "Color",
-                                extra,
-                            )? {
+                        let direct = |l: &Obj<'_>| Ok(feed_of(l)? == Feed::Roughness);
+                        // No converter to replace: "" never matches.
+                        let swap = Swap {
+                            old: "",
+                            old_input: "",
+                            new: "ShaderNodeInvert",
+                            input: "Color",
+                            output: "Color",
+                        };
+                        match swap_converter(&tree, &node, &direct, &swap, extra, a.dry_run)? {
+                            Swapped::Made(_, _) if a.dry_run => {
+                                detail = "would invert it into Roughness".into();
+                            }
+                            Swapped::Made(made, n) => {
                                 detail = format!("{made} drives {n} input(s)");
                                 node_made = Some(made);
                             }
+                            Swapped::Nothing | Swapped::Kept(_) => {}
                         }
                     }
                     Fix::LinkAlpha => {
@@ -864,8 +1004,11 @@ pub fn repair(py: Python<'_>, a: &MaterialArgs) -> OpResult {
     if fixes.len() > 200 {
         text.push_str(&format!("\n... {} more", fixes.len() - 200));
     }
-    for n in &notes {
+    for n in notes.iter().take(50) {
         text.push_str(&format!("\nNote: {n}"));
+    }
+    if notes.len() > 50 {
+        text.push_str(&format!("\n... {} more notes", notes.len() - 50));
     }
     if a.dry_run && !fixes.is_empty() {
         text.push_str("\nNothing changed (dry_run); call again without dry_run to apply.");
@@ -951,6 +1094,7 @@ fn manifest_entry(
     py: Python<'_>,
     m: &Obj<'_>,
     users: &HashMap<String, Vec<String>>,
+    read_size: bool,
 ) -> PyResult<Value> {
     let name = m.string("name")?;
     let mut entry = Map::new();
@@ -1013,7 +1157,7 @@ fn manifest_entry(
             continue;
         }
         let Some(img) = n.opt("image")? else { continue };
-        let info = image_info(py, &img)?;
+        let info = image_info(py, &img, read_size)?;
         let target = downstream(&n)?;
         let mut map = Map::new();
         map.insert("node".into(), json!(n.string("name")?));
@@ -1023,7 +1167,8 @@ fn manifest_entry(
             json!(target.as_ref().map(|t| t.1.clone())),
         );
         map.insert("via".into(), json!(target.map(|t| t.2).unwrap_or_default()));
-        map.insert("role".into(), json!(role_of(&n, &img).map(|r| r.name())));
+        let role = resolve_role(role_guess(&n, &img), &feeds_of(&n)?);
+        map.insert("role".into(), json!(role.map(|r| r.name())));
         for key in [
             "name",
             "filepath",
@@ -1051,6 +1196,9 @@ fn manifest_entry(
     Ok(Value::Object(entry))
 }
 
+/// Largest manifest returned in the reply; more goes to a file.
+const INLINE_MAX: usize = 100_000;
+
 /// action=manifest: the materials in scope as JSON, written to `path` when
 /// given.
 pub fn manifest(py: Python<'_>, a: &MaterialArgs) -> OpResult {
@@ -1059,7 +1207,7 @@ pub fn manifest(py: Python<'_>, a: &MaterialArgs) -> OpResult {
     let bpy = bpy(py)?;
     let entries: Vec<Value> = materials
         .iter()
-        .map(|m| manifest_entry(py, m, &users))
+        .map(|m| manifest_entry(py, m, &users, a.detail))
         .collect::<PyResult<_>>()?;
     let maps: usize = entries
         .iter()
@@ -1081,16 +1229,34 @@ pub fn manifest(py: Python<'_>, a: &MaterialArgs) -> OpResult {
         "unit_scale": bpy.path("context.scene.unit_settings.scale_length")?.extract::<f64>()?,
         "materials": entries,
     });
+    let unread = entries
+        .iter()
+        .flat_map(|e| e["maps"].as_array().into_iter().flatten())
+        .filter(|m| m["size"].is_null())
+        .count();
     let summary = format!(
-        "{} material(s), {maps} map(s){}",
+        "{} material(s), {maps} map(s){}{}",
         materials.len(),
         if missing.is_empty() {
             String::new()
         } else {
             format!(", {} missing file(s)", missing.len())
+        },
+        if unread > 0 {
+            format!("; size shown for loaded images only (detail=true reads the {unread} others)")
+        } else {
+            String::new()
         }
     );
     let Some(raw) = a.path.as_deref() else {
+        let bytes = serde_json::to_vec(&manifest).map_or(0, |b| b.len());
+        if bytes > INLINE_MAX {
+            return Err(invalid(format!(
+                "the manifest of {} material(s) is {} KB, too much to return: give path to write it to a file, or narrow it with name or objects",
+                materials.len(),
+                bytes / 1000
+            )));
+        }
         return Ok(Reply {
             text: format!("Material manifest: {summary}."),
             data: Some(json!({"manifest": manifest, "missing": missing})),

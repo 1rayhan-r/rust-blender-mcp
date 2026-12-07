@@ -3696,6 +3696,8 @@ fn material_repair_manifest_and_uv_align() {
         "Brick_gloss",
         "Brick_opacity",
         "Brick_diffuse_v2",
+        "Shared_roughness",
+        "Plate_Metal",
         "Wall.1001",
         "Wall.1002",
         "Wall.1003",
@@ -3934,7 +3936,14 @@ fn material_repair_manifest_and_uv_align() {
     assert_eq!(written.data["materials"], 1);
     let manifest: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(manifest["version"], 1);
-    assert!(manifest["blender"].as_str().unwrap().starts_with('5'));
+    assert!(
+        manifest["blender"]
+            .as_str()
+            .unwrap()
+            .starts_with(|c: char| c.is_ascii_digit()),
+        "{}",
+        manifest["blender"]
+    );
     let brick = &manifest["materials"][0];
     assert_eq!(brick["name"], "Brick");
     assert_eq!(brick["shader"], "ShaderNodeBsdfPrincipled");
@@ -3952,7 +3961,7 @@ fn material_repair_manifest_and_uv_align() {
     assert_eq!(normal["missing"], false);
     let abs = normal["path"].as_str().unwrap();
     assert!(
-        abs.starts_with('/') && abs.ends_with("Brick_normal.png"),
+        std::path::Path::new(abs).is_absolute() && abs.ends_with("Brick_normal.png"),
         "{abs}"
     );
     assert_eq!(normal["mapping"]["coordinates"], "UV");
@@ -3997,6 +4006,22 @@ fn material_repair_manifest_and_uv_align() {
         "{}",
         nofile.text
     );
+    // A file that is not an image is refused and the image stays as it was.
+    std::fs::write(dir.join("corrupt.png"), b"this is not an image").unwrap();
+    let corrupt = mcp.call(
+        "material",
+        json!({"action": "textures", "mode": "replace", "images": [diffuse], "path": dir.join("corrupt.png")}),
+    );
+    assert!(
+        corrupt.error && corrupt.text.contains("did not load"),
+        "{}",
+        corrupt.text
+    );
+    let kept = eval(
+        &mut mcp,
+        "b = [n for n in D.materials['Brick'].node_tree.nodes if n.bl_idname == 'ShaderNodeBsdfPrincipled'][0]\ni = b.inputs['Base Color'].links[0].from_node.image\n(i.filepath.endswith('Brick_diffuse_v2.png'), i.colorspace_settings.name)",
+    );
+    assert!(kept.contains("(True, 'sRGB')"), "{kept}");
     let reloaded = mcp.ok(
         "material",
         json!({"action": "textures", "mode": "reload", "images": ["Brick_*"]}),
@@ -4007,6 +4032,25 @@ fn material_repair_manifest_and_uv_align() {
         "{}",
         reloaded.text
     );
+    // An image with unsaved edits is skipped unless told to discard them.
+    let dirty = eval(
+        &mut mcp,
+        "i = [x for x in D.images if x.name.startswith('Brick_opacity')][0]\ni.pixels[0] = 0.5\ni.is_dirty",
+    );
+    assert!(dirty.contains("True"), "{dirty}");
+    let guarded = mcp.ok(
+        "material",
+        json!({"action": "textures", "mode": "reload", "images": ["Brick_*"]}),
+    );
+    assert_eq!(guarded.data["changed"].as_array().unwrap().len(), 3);
+    assert_eq!(guarded.data["skipped"].as_array().unwrap().len(), 1);
+    assert!(guarded.text.contains("discard_changes"), "{}", guarded.text);
+    let forced = mcp.ok(
+        "material",
+        json!({"action": "textures", "mode": "reload", "images": ["Brick_*"], "discard_changes": true}),
+    );
+    assert_eq!(forced.data["changed"].as_array().unwrap().len(), 4);
+    assert_eq!(forced.data["skipped"], json!([]));
 
     // UDIM sets are checked tile by tile.
     mcp.ok(
@@ -4024,6 +4068,23 @@ fn material_repair_manifest_and_uv_align() {
     assert_eq!(wall["udim"]["missing_tiles"], json!([1003]));
     assert_eq!(wall["udim"]["unloaded_tiles"], json!([1004]));
     assert_eq!(wall["missing"], true);
+    // Sizes of images that are not loaded are read only on request.
+    let sized = mcp.ok(
+        "material",
+        json!({"action": "textures", "images": ["E2E_Wall"], "detail": true}),
+    );
+    assert!(sized.data["images"][0]["size"].is_array(), "{}", sized.text);
+    // A UDIM set made in Blender has no file to be missing.
+    mcp.ok(
+        "exec",
+        json!({"code": "img = D.images.new('E2E_GenTiled', 64, 64, tiled=True)\nimg.source"}),
+    );
+    let generated = mcp.ok(
+        "material",
+        json!({"action": "textures", "images": ["E2E_GenTiled"]}),
+    );
+    assert_eq!(generated.data["images"][0]["missing"], false);
+    assert_eq!(generated.data["images"][0]["udim"]["generated"], true);
 
     // UV direction: a plane turned 30 degrees about Z keeps its UVs.
     mcp.ok(
@@ -4110,6 +4171,15 @@ fn material_repair_manifest_and_uv_align() {
         "{}",
         bad_edge.text
     );
+    let many_edge = mcp.call(
+        "uv",
+        json!({"objects": ["E2E_Deck", "E2E_Brick"], "method": "audit", "edge": [0, 1]}),
+    );
+    assert!(
+        many_edge.error && many_edge.text.contains("one mesh"),
+        "{}",
+        many_edge.text
+    );
     // A linked copy shares the mesh and its UVs: it is aligned once.
     mcp.ok(
         "object",
@@ -4133,6 +4203,104 @@ fn material_repair_manifest_and_uv_align() {
         neither.text
     );
 
+    // An image another material uses as colour keeps its colour space, even
+    // when only the material that reads it as data is repaired.
+    mcp.ok(
+        "exec",
+        json!({"code": format!("img = D.images.load('{d}/Shared_roughness.png')\nfor name, sock in (('E2E_ShareA', 'Roughness'), ('E2E_ShareB', 'Base Color')):\n    m = D.materials.new(name)\n    m.use_nodes = True\n    t = m.node_tree\n    p = [n for n in t.nodes if n.bl_idname == 'ShaderNodeBsdfPrincipled'][0]\n    x = t.nodes.new('ShaderNodeTexImage')\n    x.image = img\n    t.links.new(x.outputs[0], p.inputs[sock])\nimg.colorspace_settings.name = 'sRGB'\nimg.colorspace_settings.name")}),
+    );
+    let shared_repair = mcp.ok(
+        "material",
+        json!({"action": "repair", "name": "E2E_ShareA"}),
+    );
+    assert!(
+        !fixes(&shared_repair)
+            .iter()
+            .any(|f| f.ends_with("non_color")),
+        "{}",
+        shared_repair.text
+    );
+    assert!(
+        shared_repair.text.contains("also used as colour"),
+        "{}",
+        shared_repair.text
+    );
+    let still = eval(
+        &mut mcp,
+        "D.images['Shared_roughness.png'].colorspace_settings.name",
+    );
+    assert!(still.contains("sRGB"), "{still}");
+    // A colour map named like a data map, behind a node, is left alone.
+    mcp.ok(
+        "exec",
+        json!({"code": format!("img = D.images.load('{d}/Plate_Metal.png')\nm = D.materials.new('E2E_Mixed')\nm.use_nodes = True\nt = m.node_tree\np = [n for n in t.nodes if n.bl_idname == 'ShaderNodeBsdfPrincipled'][0]\nx = t.nodes.new('ShaderNodeTexImage')\nx.image = img\nh = t.nodes.new('ShaderNodeHueSaturation')\nt.links.new(x.outputs[0], h.inputs['Color'])\nt.links.new(h.outputs[0], p.inputs['Base Color'])\nimg.colorspace_settings.name")}),
+    );
+    let mixed = mcp.ok("material", json!({"action": "repair", "name": "E2E_Mixed"}));
+    assert_eq!(mixed.data["fixes"], json!([]), "{}", mixed.text);
+    assert!(mixed.text.contains("other nodes"), "{}", mixed.text);
+    let space = eval(
+        &mut mcp,
+        "D.images['Plate_Metal.png'].colorspace_settings.name",
+    );
+    assert!(space.contains("sRGB"), "{space}");
+
+    // Swapping a Bump node for a Normal Map node keeps its strength; one
+    // with a Distance has no Normal Map equivalent and stays.
+    mcp.ok(
+        "exec",
+        json!({"code": format!("for name, key, val in (('E2E_BumpKeep', 'Strength', 0.3), ('E2E_BumpDist', 'Distance', 0.5)):
+    img = D.images.load('{d}/Brick_normal.png', check_existing=False)
+    m = D.materials.new(name)
+    m.use_nodes = True
+    t = m.node_tree
+    p = [n for n in t.nodes if n.bl_idname == 'ShaderNodeBsdfPrincipled'][0]
+    x = t.nodes.new('ShaderNodeTexImage')
+    x.image = img
+    b = t.nodes.new('ShaderNodeBump')
+    b.inputs[key].default_value = val
+    t.links.new(x.outputs[0], b.inputs['Height'])
+    t.links.new(b.outputs[0], p.inputs['Normal'])
+len(D.images)")}),
+    );
+    let kept = mcp.ok(
+        "material",
+        json!({"action": "repair", "name": "E2E_BumpKeep"}),
+    );
+    assert!(
+        fixes(&kept).iter().any(|f| f == "normal:normal_map_node"),
+        "{}",
+        kept.text
+    );
+    let strength = eval(
+        &mut mcp,
+        "t = D.materials['E2E_BumpKeep'].node_tree
+k = lambda i: [n for n in t.nodes if n.bl_idname == i]
+(round(k('ShaderNodeNormalMap')[0].inputs['Strength'].default_value, 2), len(k('ShaderNodeBump')))",
+    );
+    assert!(strength.contains("(0.3, 0)"), "{strength}");
+    let distance = mcp.ok(
+        "material",
+        json!({"action": "repair", "name": "E2E_BumpDist"}),
+    );
+    assert!(
+        !fixes(&distance)
+            .iter()
+            .any(|f| f.ends_with("normal_map_node")),
+        "{}",
+        distance.text
+    );
+    assert!(
+        distance.text.contains("Distance or Invert"),
+        "{}",
+        distance.text
+    );
+    let bump = eval(
+        &mut mcp,
+        "t = D.materials['E2E_BumpDist'].node_tree
+len([n for n in t.nodes if n.bl_idname == 'ShaderNodeBump'])",
+    );
+    assert!(bump.contains('1'), "{bump}");
+
     // The new actions run as batch steps.
     let batch = mcp.ok(
         "batch",
@@ -4143,6 +4311,25 @@ fn material_repair_manifest_and_uv_align() {
         ]}),
     );
     assert!(!batch.error, "{}", batch.text);
+
+    // A manifest too large to return goes to a file.
+    mcp.ok(
+        "exec",
+        json!({"code": "for i in range(1500):\n    D.materials.new('E2E_Many_%d' % i)"}),
+    );
+    let big = mcp.call(
+        "material",
+        json!({"action": "manifest", "name": "E2E_Many_*"}),
+    );
+    assert!(big.error && big.text.contains("give path"), "{}", big.text);
+    let some = mcp.ok(
+        "material",
+        json!({"action": "manifest", "name": "E2E_Many_1?"}),
+    );
+    assert_eq!(
+        some.data["manifest"]["materials"].as_array().unwrap().len(),
+        10
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
     mcp.ok("session", json!({"action": "close"}));
