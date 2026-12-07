@@ -3520,3 +3520,138 @@ fn pipelined_requests_are_all_answered_in_order() {
     let expected: String = (0..40).step_by(2).map(|n| format!("{n},")).collect();
     assert!(order.text.contains(&expected), "{}", order.text);
 }
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn render_settings_and_configure_read_validate_apply_and_roll_back() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+
+    let all = mcp.ok("render", json!({"action": "settings"}));
+    let s = &all.data["settings"];
+    for group in [
+        "engine",
+        "device",
+        "frame",
+        "resolution",
+        "region",
+        "output",
+        "sampling",
+        "denoise",
+        "light_paths",
+        "color",
+        "passes",
+    ] {
+        assert!(s.get(group).is_some(), "{group} missing: {}", all.text);
+    }
+    assert!(s["engine"]["engines"].as_array().unwrap().len() >= 2);
+
+    let only = mcp.ok(
+        "render",
+        json!({"action": "settings", "fields": ["sampling"]}),
+    );
+    assert_eq!(only.data["settings"].as_object().unwrap().len(), 1);
+    let bad = mcp.call("render", json!({"action": "settings", "fields": ["nope"]}));
+    assert!(bad.error && bad.text.contains("Groups:"), "{}", bad.text);
+
+    let done = mcp.ok(
+        "render",
+        json!({
+            "action": "configure", "engine": "CYCLES", "samples": 24, "denoise": false,
+            "adaptive_threshold": 0.02, "time_limit": 30.0, "max_bounces": 6,
+            "resolution": [320, 180], "percentage": 50,
+            "region": [0.25, 0.25, 0.75, 0.75],
+            "view_transform": "Standard", "exposure": 0.5, "frames": [1, 12, 2],
+            "film_transparent": true,
+            "settings": {"cycles.use_adaptive_sampling": true}
+        }),
+    );
+    let e = &done.data["effective"];
+    assert_eq!(e["engine"]["engine"], "CYCLES", "{}", done.text);
+    assert_eq!(e["sampling"]["samples"], 24);
+    assert_eq!(e["sampling"]["time_limit"], 30.0);
+    assert_eq!(e["denoise"]["use_denoising"], false);
+    assert_eq!(e["light_paths"]["max_bounces"], 6);
+    assert_eq!(e["resolution"]["effective"], json!([160, 90]));
+    assert_eq!(e["region"]["enabled"], true);
+    assert_eq!(e["region"]["rect"], json!([0.25, 0.25, 0.75, 0.75]));
+    assert_eq!(e["color"]["view_transform"], "Standard");
+    assert_eq!(e["frame"]["frame_end"], 12);
+    assert_eq!(e["frame"]["frame_step"], 2);
+    assert_eq!(e["output"]["film_transparent"], true);
+    assert!(done.data["changed"].as_u64().unwrap() >= 8, "{}", done.text);
+    assert!(done.data["unsupported"].as_array().unwrap().is_empty());
+
+    // Clearing the region, and an option the engine has no equivalent for.
+    let cleared = mcp.ok(
+        "render",
+        json!({"action": "configure", "engine": "workbench", "samples": 8, "region": [0, 0, 1, 1]}),
+    );
+    assert_eq!(cleared.data["effective"]["region"]["enabled"], false);
+    assert_eq!(
+        cleared.data["effective"]["engine"]["engine"],
+        "BLENDER_WORKBENCH"
+    );
+    assert_eq!(
+        cleared.data["unsupported"].as_array().unwrap().len(),
+        1,
+        "{}",
+        cleared.text
+    );
+
+    // A Cycles-only option while another engine is active is kept, with a warning.
+    let warned = mcp.ok("render", json!({"action": "configure", "max_bounces": 4}));
+    assert!(
+        warned.data["warnings"].to_string().contains("no effect"),
+        "{}",
+        warned.text
+    );
+
+    // Bad input is refused with the valid choices, and nothing half-applies.
+    let before = mcp.ok("render", json!({"action": "settings"})).data["settings"].clone();
+    for args in [
+        json!({"action": "configure", "view_transform": "Nonexistent", "exposure": 2.0}),
+        json!({"action": "configure", "samples": 0}),
+        json!({"action": "configure", "resolution": [2, 2]}),
+        json!({"action": "configure", "region": [0.8, 0.2, 0.2, 0.8]}),
+        json!({"action": "configure", "camera": "Nope"}),
+        json!({"action": "configure", "device": "TOASTER"}),
+        json!({"action": "configure", "settings": {"cycles.nope": 1}}),
+        json!({"action": "configure"}),
+    ] {
+        let out = mcp.call("render", args.clone());
+        assert!(out.error, "{args} should be refused: {}", out.text);
+    }
+    let after = mcp.ok("render", json!({"action": "settings"})).data["settings"].clone();
+    assert_eq!(before, after, "a refused configure changed something");
+    let vt = mcp.call(
+        "render",
+        json!({"action": "configure", "view_transform": "Nonexistent"}),
+    );
+    assert!(vt.text.contains("Standard"), "{}", vt.text);
+
+    // One undo step, and usable inside an atomic batch next to scene edits.
+    let batch = mcp.ok(
+        "batch",
+        json!({"steps": [
+            {"op": "render", "args": {"action": "configure", "engine": "CYCLES", "samples": 7}},
+            {"op": "object", "args": {"action": "create", "kind": "cube", "name": "Cfg_Cube"}},
+            {"op": "render", "args": {"action": "settings", "fields": ["sampling"]}}
+        ]}),
+    );
+    assert!(batch.text.contains("committed"), "{}", batch.text);
+    let now = mcp.ok(
+        "render",
+        json!({"action": "settings", "fields": ["sampling"]}),
+    );
+    assert_eq!(now.data["settings"]["sampling"]["samples"], 7);
+    let refused = mcp.call(
+        "batch",
+        json!({"dry_run": true, "steps": [{"op": "render", "args": {"action": "run"}}]}),
+    );
+    assert!(
+        refused.error && refused.text.contains("settings"),
+        "{}",
+        refused.text
+    );
+}

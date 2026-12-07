@@ -102,7 +102,10 @@ impl Op {
                         Err(_) => true,
                     })
             }
-            Op::Render(a) => !matches!(a.action, RenderAction::Status | RenderAction::Image),
+            Op::Render(a) => !matches!(
+                a.action,
+                RenderAction::Status | RenderAction::Image | RenderAction::Settings
+            ),
             Op::Undo(_) | Op::Asset(_) => true,
         }
     }
@@ -382,6 +385,10 @@ pub enum RenderAction {
     Cancel,
     /// Fetch a preview image (optionally cropped) from a completed background render job.
     Image,
+    /// Read the effective render configuration: engine, device, sampling, denoising, light paths, resolution, region, colour management, output and passes.
+    Settings,
+    /// Apply render options from typed fields (and raw scene paths in `settings`) as one undo step, then report what changed, what the engine cannot take, and the effective result.
+    Configure,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -410,7 +417,8 @@ pub struct RenderArgs {
     /// Frame to render. Default: the current frame.
     #[serde(default)]
     pub frame: Option<i32>,
-    /// Render an animation instead: [start, end, step].
+    /// Render an animation instead: [start, end, step]. With configure it
+    /// sets the scene frame range.
     #[serde(default)]
     pub frames: Option<[i32; 3]>,
     /// Where to save. A file for a still, a directory or prefix for an
@@ -420,6 +428,46 @@ pub struct RenderArgs {
     /// Longer side of the image returned to you (default 1024, 0 = none).
     #[serde(default)]
     pub preview_size: Option<u32>,
+    /// settings: groups to return, any of engine, device, frame, resolution,
+    /// region, output, sampling, denoise, light_paths, color, passes. Default: all.
+    #[serde(default)]
+    pub fields: Option<Vec<String>>,
+    /// configure: CPU or GPU (Cycles).
+    #[serde(default)]
+    pub device: Option<String>,
+    /// configure: resolution scale in percent (1..1000).
+    #[serde(default)]
+    pub percentage: Option<u32>,
+    /// configure: denoise the render (Cycles).
+    #[serde(default)]
+    pub denoise: Option<bool>,
+    /// configure: Cycles adaptive sampling noise threshold; 0 turns it off.
+    #[serde(default)]
+    pub adaptive_threshold: Option<f32>,
+    /// configure: Cycles render time limit in seconds per frame; 0 = none.
+    #[serde(default)]
+    pub time_limit: Option<f32>,
+    /// configure: Cycles total light bounces.
+    #[serde(default)]
+    pub max_bounces: Option<u32>,
+    /// configure: transparent background (film).
+    #[serde(default)]
+    pub film_transparent: Option<bool>,
+    /// configure: render only this normalized rectangle [x0, y0, x1, y1]
+    /// (top-left origin); [0, 0, 1, 1] clears the region.
+    #[serde(default)]
+    pub region: Option<[f32; 4]>,
+    /// configure: colour management view transform, e.g. AgX, Filmic, Standard.
+    #[serde(default)]
+    pub view_transform: Option<String>,
+    /// configure: exposure in EV.
+    #[serde(default)]
+    pub exposure: Option<f32>,
+    /// configure: any other scene property by path from the scene, e.g.
+    /// {"cycles.use_adaptive_sampling": true, "render.use_motion_blur": false}.
+    /// Wrong names or values come back with the valid ones.
+    #[serde(default)]
+    pub settings: Option<Map<String, Value>>,
 }
 
 /// What the bridge handler takes; the tool argument is the action in the merged struct.
@@ -1739,6 +1787,7 @@ pub const BATCH_OPS: &[&str] = &[
     "measure",
     "file",
     "exec",
+    "render",
 ];
 
 /// Names of tools that were merged into others: the tool that took them over
@@ -1760,7 +1809,8 @@ pub const MAX_BATCH_STEPS: usize = 200;
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BatchStep {
     /// The tool this step calls: object, set, modifier, material, mesh_edit,
-    /// nodes, uv, animate, stage, scene, inspect, measure, file or exec.
+    /// nodes, uv, animate, stage, scene, inspect, measure, file, exec, or
+    /// render with action settings or configure.
     pub op: String,
     /// The arguments of that tool, exactly as it takes them on its own.
     #[serde(default)]
@@ -1810,6 +1860,19 @@ impl BatchStep {
             "measure" => Op::Measure(parse(a)?),
             "file" => Op::File(parse(a)?),
             "exec" => Op::Exec(parse(a)?),
+            "render" => {
+                let args: RenderArgs = parse(a)?;
+                if !matches!(
+                    args.action,
+                    RenderAction::Settings | RenderAction::Configure
+                ) {
+                    return Err(
+                        "only render action=settings and action=configure can run in a batch"
+                            .into(),
+                    );
+                }
+                Op::Render(args)
+            }
             "batch" => return Err("a batch cannot contain another batch".into()),
             other => {
                 return Err(format!(
@@ -1902,7 +1965,7 @@ mod tests {
                 .contains("another batch")
         );
         assert!(
-            step("render", json!({}))
+            step("look", json!({}))
                 .to_op()
                 .unwrap_err()
                 .contains("Steps can be")
@@ -2006,6 +2069,21 @@ mod tests {
             });
             assert!(op.mutates(), "read_only={read_only}");
         }
+    }
+
+    #[test]
+    fn render_settings_read_and_configure_writes() {
+        let render =
+            |action: &str| Op::Render(serde_json::from_value(json!({"action": action})).unwrap());
+        assert!(!render("settings").mutates());
+        assert!(!render("status").mutates());
+        assert!(render("configure").mutates());
+        assert!(render("run").mutates());
+        let ok = |args: Value| step("render", args).to_op().is_ok();
+        assert!(ok(json!({"action": "configure", "samples": 8})));
+        assert!(ok(json!({"action": "settings"})));
+        assert!(!ok(json!({"action": "run"})));
+        assert!(!ok(json!({})));
     }
 
     #[test]

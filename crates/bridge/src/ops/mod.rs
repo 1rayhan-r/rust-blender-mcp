@@ -16,6 +16,7 @@ pub mod modifier;
 pub mod nodes;
 pub mod object;
 pub mod render;
+pub mod render_cfg;
 pub mod scatter;
 pub mod scene;
 pub mod set;
@@ -122,6 +123,7 @@ fn undo_label(op: &Op) -> Option<&'static str> {
         Op::MeshEdit(_) => "mesh_edit",
         Op::Uv(_) if op.mutates() => "uv",
         Op::Bake(_) => "bake",
+        Op::Render(a) if matches!(a.action, bmcp_proto::RenderAction::Configure) => "render",
         Op::Animate(a) if !matches!(a.action, AnimateAction::Get) => "animate",
         Op::Stage(_) if op.mutates() => "stage",
         Op::Scene(_) if op.mutates() => "view_layer",

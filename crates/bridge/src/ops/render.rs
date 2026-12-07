@@ -15,10 +15,15 @@ use std::time::{Instant, SystemTime};
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 
 pub fn run(py: Python<'_>, job: &Job, a: &RenderArgs) -> OpResult {
-    if !matches!(a.action, bmcp_proto::RenderAction::Run) {
-        return Err(invalid(
-            "render start, status, cancel and image are handled by the MCP server; the bridge only runs blocking renders",
-        ));
+    match a.action {
+        bmcp_proto::RenderAction::Run => {}
+        bmcp_proto::RenderAction::Settings => return super::render_cfg::settings(py, a),
+        bmcp_proto::RenderAction::Configure => return super::render_cfg::configure(py, a),
+        _ => {
+            return Err(invalid(
+                "render start, status, cancel and image are handled by the MCP server; the bridge runs blocking renders, settings and configure",
+            ));
+        }
     }
     let bpy = bpy(py)?;
     let scene = bpy.path("context.scene")?;

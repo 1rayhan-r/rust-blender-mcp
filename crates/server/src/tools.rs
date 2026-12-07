@@ -347,7 +347,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Final render with the scene's engine (or an override): blocking still/animation (action=run, default), or non-blocking background worker from a checkpoint snapshot (action=start -> status -> image with optional normalized crop, or cancel). For quick checks use look."
+        description = "Final render with the scene's engine (or an override): blocking still/animation (action=run, default), or non-blocking background worker from a checkpoint snapshot (action=start -> status -> image with optional normalized crop, or cancel). action=settings reads the effective render configuration (fields picks groups: engine, device, frame, resolution, region, output, sampling, denoise, light_paths, color, passes) and warns about conflicts such as GPU without a compute device; action=configure sets typed fields (engine, device, resolution, percentage, camera, samples, denoise, adaptive_threshold, time_limit, max_bounces, film_transparent, region, view_transform, exposure, frames, output) and any raw scene path in settings as one undo step, then returns what changed, what the engine cannot take, warnings and the effective result. For quick checks use look."
     )]
     async fn render(
         &self,
@@ -475,6 +475,7 @@ impl BlenderServer {
                     Err(e) => Ok(error_result(format!("{e:#}"))),
                 }
             }
+            RenderAction::Settings | RenderAction::Configure => self.run(Op::Render(args)).await,
             RenderAction::Run => {
                 // Clients that sent a progress token get one notification per frame.
                 let progress = meta.get_progress_token().map(|token| {
@@ -718,7 +719,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Several tool calls in one round trip. Each step names a tool (object, set, modifier, material, mesh_edit, nodes, uv, animate, stage, scene, inspect, measure, file, exec) and its usual arguments, including its action. Every step is checked before any runs. By default the batch is atomic: one undo step, and if any step fails all of them are rolled back. dry_run only validates. expected_revision (the revision scene and file report) refuses to run if the scene changed meanwhile. Returns each step's result and the revision before and after."
+        description = "Several tool calls in one round trip. Each step names a tool (object, set, modifier, material, mesh_edit, nodes, uv, animate, stage, scene, inspect, measure, file, exec, or render with action settings or configure) and its usual arguments, including its action. Every step is checked before any runs. By default the batch is atomic: one undo step, and if any step fails all of them are rolled back. dry_run only validates. expected_revision (the revision scene and file report) refuses to run if the scene changed meanwhile. Returns each step's result and the revision before and after."
     )]
     async fn batch(
         &self,
