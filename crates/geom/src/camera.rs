@@ -78,10 +78,17 @@ pub fn spread_frames(start: i32, end: i32, n: usize) -> Vec<i32> {
         _ => (0..n)
             .map(|i| {
                 let t = i as f64 / (n - 1) as f64;
-                (f64::from(start) + t * f64::from(end - start)).round() as i32
+                (f64::from(start) + t * (f64::from(end) - f64::from(start))).round() as i32
             })
             .collect(),
     }
+}
+
+/// True when `degrees` is a whole number of full turns (360, -720, ...),
+/// within a rounding error: the end of such a sweep is its start again.
+pub fn is_full_turns(degrees: f64) -> bool {
+    let turns = degrees.abs() / 360.0;
+    turns >= 1.0 - 1e-9 && (turns - turns.round()).abs() < 1e-9
 }
 
 /// A circle around a centre, always looking at it.
@@ -112,15 +119,17 @@ pub struct CameraKey {
 }
 
 impl Orbit {
-    /// A full turn at constant speed: its last frame stops one step short
-    /// of the first, so the animation loops without a repeated frame.
+    /// A linear sweep of whole turns: its last frame stops one step short of
+    /// the first, so the animation loops without a repeated frame. Any other
+    /// sweep ends exactly on its end angle.
     pub fn loops(&self) -> bool {
-        self.degrees.abs() >= 360.0 - 1e-9 && self.ease == Ease::Linear
+        is_full_turns(self.degrees) && self.ease == Ease::Linear
     }
 }
 
-/// One key per frame along the orbit.
-pub fn orbit_keys(o: &Orbit) -> Vec<CameraKey> {
+/// One key per frame along the orbit. None when a frame number does not fit
+/// an i32.
+pub fn orbit_keys(o: &Orbit) -> Option<Vec<CameraKey>> {
     let n = o.frames.max(2);
     let steps = if o.loops() { n } else { n - 1 };
     let mut keys: Vec<CameraKey> = Vec::with_capacity(n as usize);
@@ -141,12 +150,12 @@ pub fn orbit_keys(o: &Orbit) -> Vec<CameraKey> {
             rotation[2] = unwrap_angle(prev.rotation[2], rotation[2]);
         }
         keys.push(CameraKey {
-            frame: o.frame_start + k as i32,
+            frame: o.frame_start.checked_add(i32::try_from(k).ok()?)?,
             location,
             rotation,
         });
     }
-    keys
+    Some(keys)
 }
 
 #[cfg(test)]
@@ -238,7 +247,7 @@ mod tests {
             ease: Ease::Linear,
         };
         assert!(o.loops());
-        let keys = orbit_keys(&o);
+        let keys = orbit_keys(&o).unwrap();
         assert_eq!(keys.len(), 48);
         assert_eq!((keys[0].frame, keys[47].frame), (1, 48));
         // Starts in front of the centre (-Y), a quarter later on +X.
@@ -281,7 +290,7 @@ mod tests {
             ease: Ease::InOut,
         };
         assert!(!o.loops());
-        let keys = orbit_keys(&o);
+        let keys = orbit_keys(&o).unwrap();
         assert_eq!(keys.len(), 11);
         assert_eq!(keys[10].frame, 20);
         assert!(close(keys[0].location[0], 5.0) && close(keys[0].location[1], 0.0));
@@ -294,5 +303,65 @@ mod tests {
             ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
         };
         assert!(step(0) < step(4) / 3.0);
+    }
+
+    #[test]
+    fn only_whole_turns_loop() {
+        for d in [360.0, -360.0, 720.0, 36000.0, 360.0 - 1e-7] {
+            assert!(is_full_turns(d), "{d}");
+        }
+        for d in [90.0, 359.0, 400.0, 540.0, -1080.5, 0.0] {
+            assert!(!is_full_turns(d), "{d}");
+        }
+        let orbit = |degrees: f64, ease: Ease| Orbit {
+            center: [0.0; 3],
+            radius: 5.0,
+            height: 0.0,
+            start_deg: 0.0,
+            degrees,
+            frame_start: 1,
+            frames: 48,
+            ease,
+        };
+        assert!(orbit(720.0, Ease::Linear).loops());
+        assert!(
+            !orbit(360.0, Ease::InOut).loops(),
+            "an eased turn repeats a frame"
+        );
+        // 540 and 400 degrees are not loops: the last frame lands on the end angle.
+        for degrees in [540.0, 400.0, -450.0] {
+            let o = orbit(degrees, Ease::Linear);
+            assert!(!o.loops(), "{degrees}");
+            let keys = orbit_keys(&o).unwrap();
+            let last = keys.last().unwrap().location;
+            let end = degrees.to_radians();
+            assert!(close(last[0], 5.0 * end.cos()) && close(last[1], 5.0 * end.sin()));
+        }
+        // A full linear turn stays one step short of the start.
+        let keys = orbit_keys(&orbit(720.0, Ease::Linear)).unwrap();
+        let (last, first) = (keys[47].location, keys[0].location);
+        assert!((last[0] - first[0]).abs() > 0.1 || (last[1] - first[1]).abs() > 0.1);
+    }
+
+    #[test]
+    fn frame_numbers_never_overflow() {
+        let o = Orbit {
+            center: [0.0; 3],
+            radius: 1.0,
+            height: 0.0,
+            start_deg: 0.0,
+            degrees: 90.0,
+            frame_start: i32::MAX - 1,
+            frames: 4,
+            ease: Ease::Linear,
+        };
+        assert!(orbit_keys(&o).is_none());
+        let fits = Orbit { frames: 2, ..o };
+        assert_eq!(orbit_keys(&fits).unwrap()[1].frame, i32::MAX);
+        // The span between the ends does not fit an i32 either.
+        assert_eq!(
+            spread_frames(-2_000_000_000, 2_000_000_000, 3),
+            vec![-2_000_000_000, 0, 2_000_000_000]
+        );
     }
 }

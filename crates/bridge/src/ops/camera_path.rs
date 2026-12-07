@@ -5,10 +5,11 @@ use crate::error::{OpErr, OpResult, describe, invalid};
 use crate::kwargs;
 use crate::ops::animate::channels;
 use crate::ops::look::{bounds, pick_targets};
+use crate::ops::object::spline_length;
 use crate::ops::stage::read_viewpoints;
 use crate::ops::util::update;
 use crate::px::{Obj, Px, bpy, num};
-use bmcp_geom::camera::{Ease, Orbit, fit_distance, orbit_keys, spread_frames};
+use bmcp_geom::camera::{Ease, Orbit, fit_distance, is_full_turns, orbit_keys, spread_frames};
 use bmcp_proto::{AnimateArgs, CameraPathMode, PathEase, Reply};
 use pyo3::prelude::*;
 use serde_json::{Value, json};
@@ -21,6 +22,10 @@ const FOLLOW: &str = "PathFollow";
 const TRACK: &str = "PathTrack";
 /// Most frames one path may key.
 const MAX_FRAMES: i64 = 20_000;
+/// Blender's frame limits for the scene range and the current frame: outside
+/// them it clamps without a word.
+const FRAME_MIN: i64 = 0;
+const FRAME_MAX: i64 = 1_048_574;
 /// Elevation of an automatic orbit above the centre of its targets.
 const AUTO_ELEVATION_DEG: f64 = 20.0;
 /// Room around the targets when the orbit radius is automatic.
@@ -59,7 +64,7 @@ fn mode_name(m: CameraPathMode) -> &'static str {
 
 /// Fails on arguments that belong to another mode, so a misplaced field
 /// is never silently ignored.
-fn check_fields(a: &AnimateArgs, mode: CameraPathMode) -> Result<(), OpErr> {
+fn check_fields(a: &AnimateArgs, mode: CameraPathMode) -> Result<(), String> {
     let given: [(&str, bool, &[CameraPathMode]); 9] = [
         ("radius", a.radius.is_some(), &[CameraPathMode::Orbit]),
         ("height", a.height.is_some(), &[CameraPathMode::Orbit]),
@@ -94,17 +99,34 @@ fn check_fields(a: &AnimateArgs, mode: CameraPathMode) -> Result<(), OpErr> {
     for (name, present, modes) in given {
         if present && !modes.contains(&mode) {
             let names: Vec<&str> = modes.iter().map(|m| mode_name(*m)).collect();
-            return Err(invalid(format!(
+            return Err(format!(
                 "{name} is for camera_path mode={}, not mode={}",
                 names.join(" or "),
                 mode_name(mode)
-            )));
+            ));
         }
     }
-    if !a.keys.is_empty() || a.path.is_some() {
-        return Err(invalid(
-            "camera_path does not take keys or path; use action=key for single keyframes",
+    // Fields of the other animate actions: never silently ignored.
+    let other: [(&str, bool); 6] = [
+        ("target", a.target.is_some()),
+        ("keys", !a.keys.is_empty()),
+        ("interpolation", a.interpolation.is_some()),
+        ("path", a.path.is_some()),
+        ("fps", a.fps.is_some()),
+        ("frame", a.frame.is_some()),
+    ];
+    if let Some((name, _)) = other.iter().find(|(_, given)| *given) {
+        return Err(format!(
+            "{name} belongs to the other animate actions; camera_path takes mode, camera, targets, frames, frame_start, frame_end, ease, lens and the mode's own fields"
         ));
+    }
+    if a.frames.is_some() && !a.key_frames.is_empty() {
+        return Err("give frames or key_frames, not both: key_frames already set where each viewpoint lands".into());
+    }
+    if a.frames.is_some() && a.frame_end.is_some() {
+        return Err(
+            "give frames or frame_end, not both: they both set the length of the path".into(),
+        );
     }
     Ok(())
 }
@@ -213,31 +235,59 @@ fn interpolate(id: &Obj<'_>, paths: &[&str], ease: PathEase) -> PyResult<()> {
     Ok(())
 }
 
-/// Frame range of the path: frame_end wins over frames.
-fn range(a: &AnimateArgs, start: i64, default_len: i64) -> Result<(i64, i64), OpErr> {
-    if a.frames == Some(0) {
-        return Err(invalid("frames must be at least 2"));
+fn check_frame(v: i64, what: &str) -> Result<(), String> {
+    if (FRAME_MIN..=FRAME_MAX).contains(&v) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{what} {v} is outside the frames Blender can play, {FRAME_MIN} to {FRAME_MAX}"
+        ))
     }
+}
+
+fn check_count(frames: i64) -> Result<(), String> {
+    if frames > MAX_FRAMES {
+        Err(format!(
+            "{frames} frames is more than one camera path may key ({MAX_FRAMES})"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Frame range of the path: from `start`, `frames` long, or up to frame_end,
+/// or `default_len` long.
+fn range(a: &AnimateArgs, start: i64, default_len: i64) -> Result<(i64, i64), String> {
+    if matches!(a.frames, Some(0 | 1)) {
+        return Err("frames must be at least 2".into());
+    }
+    check_frame(start, "frame_start")?;
     let end = match (a.frame_end, a.frames) {
         (Some(e), _) => i64::from(e),
         (None, Some(n)) => start + i64::from(n) - 1,
         (None, None) => start + default_len - 1,
     };
-    if end <= start {
-        return Err(invalid(format!(
-            "a camera path needs at least 2 frames: frame_start {start}, frame_end {end}"
-        )));
+    if end > start {
+        check_count(end - start + 1)?;
     }
-    if end - start + 1 > MAX_FRAMES {
-        return Err(invalid(format!(
-            "{} frames is more than one camera path may key ({MAX_FRAMES})",
-            end - start + 1
-        )));
+    check_frame(
+        end,
+        if a.frame_end.is_some() {
+            "frame_end"
+        } else {
+            "the last frame"
+        },
+    )?;
+    if end <= start {
+        return Err(format!(
+            "a camera path needs at least 2 frames: frame_start {start}, frame_end {end}"
+        ));
     }
     Ok((start, end))
 }
 
-fn set_scene_range(scene: &Obj<'_>, start: i64, end: i64) -> PyResult<()> {
+/// Sets the scene's frame range and checks that Blender kept it.
+fn set_scene_range(scene: &Obj<'_>, start: i64, end: i64) -> Result<(), OpErr> {
     // Blender clamps each bound against the other: order the writes.
     if start > scene.i("frame_end")? {
         scene.setattr("frame_end", end)?;
@@ -245,6 +295,13 @@ fn set_scene_range(scene: &Obj<'_>, start: i64, end: i64) -> PyResult<()> {
     } else {
         scene.setattr("frame_start", start)?;
         scene.setattr("frame_end", end)?;
+    }
+    let kept = (scene.i("frame_start")?, scene.i("frame_end")?);
+    if kept != (start, end) {
+        return Err(invalid(format!(
+            "Blender kept the frame range {}-{} instead of {start}-{end}",
+            kept.0, kept.1
+        )));
     }
     Ok(())
 }
@@ -255,7 +312,7 @@ fn r4(v: f64) -> f64 {
 
 pub fn run(py: Python<'_>, a: &AnimateArgs) -> OpResult {
     let mode = a.mode.unwrap_or_default();
-    check_fields(a, mode)?;
+    check_fields(a, mode).map_err(invalid)?;
     if let Some(l) = a.lens
         && !(l.is_finite() && (1.0..=5000.0).contains(&l))
     {
@@ -279,7 +336,7 @@ pub fn run(py: Python<'_>, a: &AnimateArgs) -> OpResult {
             check_orbit(a).map_err(invalid)?;
             // Unknown target names fail here, before the camera is touched.
             pick_targets(py, &a.targets)?;
-            let (s, e) = range(a, start, 120)?;
+            let (s, e) = range(a, start, 120).map_err(invalid)?;
             Plan::Orbit(s, e)
         }
     };
@@ -426,7 +483,7 @@ fn orbit(
     });
     let degrees = a.degrees.unwrap_or(360.0);
     let start_deg = a.start_angle.unwrap_or(-90.0);
-    let default_ease = if degrees.abs() >= 360.0 {
+    let default_ease = if is_full_turns(degrees) {
         PathEase::Linear
     } else {
         PathEase::EaseInOut
@@ -442,7 +499,7 @@ fn orbit(
         frames: (end - start + 1) as u32,
         ease: geom_ease(ease),
     };
-    let keys = orbit_keys(&o);
+    let keys = orbit_keys(&o).ok_or_else(|| invalid("the orbit's frame numbers do not fit"))?;
     for k in &keys {
         cam.setattr("location", k.location.to_vec())?;
         cam.setattr("rotation_euler", k.rotation.to_vec())?;
@@ -489,6 +546,41 @@ struct ViewpointPlan {
     ease: PathEase,
 }
 
+/// The scene range and the frame of each of `n` viewpoints.
+fn viewpoint_frames(a: &AnimateArgs, start: i64, n: usize) -> Result<(i64, i64, Vec<i32>), String> {
+    let (start, end, frames) = if a.key_frames.is_empty() {
+        let (s, e) = range(a, start, 48 * (n as i64 - 1) + 1)?;
+        (s, e, spread_frames(s as i32, e as i32, n))
+    } else {
+        if a.key_frames.len() != n {
+            return Err(format!(
+                "key_frames has {} frame(s) for {n} viewpoint(s): give one frame per viewpoint",
+                a.key_frames.len()
+            ));
+        }
+        for f in &a.key_frames {
+            check_frame(i64::from(*f), "key_frames entry")?;
+        }
+        if a.key_frames.windows(2).any(|w| w[1] <= w[0]) {
+            return Err("key_frames must increase from one viewpoint to the next".into());
+        }
+        let first = i64::from(a.key_frames[0]);
+        let last = i64::from(a.key_frames[n - 1]);
+        let s = a.frame_start.map(i64::from).unwrap_or(first).min(first);
+        let e = a.frame_end.map(i64::from).unwrap_or(last).max(last);
+        check_frame(s, "frame_start")?;
+        check_frame(e, "frame_end")?;
+        check_count(e - s + 1)?;
+        (s, e, a.key_frames.clone())
+    };
+    if frames.windows(2).any(|w| w[1] <= w[0]) {
+        return Err(format!(
+            "{n} viewpoints do not fit in frames {start}-{end}: give more frames"
+        ));
+    }
+    Ok((start, end, frames))
+}
+
 fn plan_viewpoints(py: Python<'_>, a: &AnimateArgs, start: i64) -> Result<ViewpointPlan, OpErr> {
     let scene = bpy(py)?.path("context.scene")?;
     let map = read_viewpoints(&scene)?;
@@ -524,40 +616,7 @@ fn plan_viewpoints(py: Python<'_>, a: &AnimateArgs, start: i64) -> Result<Viewpo
         }
         saved.push(vp.clone());
     }
-    let (start, end, frames) = if a.key_frames.is_empty() {
-        let (s, e) = range(a, start, 48 * (names.len() as i64 - 1) + 1)?;
-        (s, e, spread_frames(s as i32, e as i32, names.len()))
-    } else {
-        if a.key_frames.len() != names.len() {
-            return Err(invalid(format!(
-                "key_frames has {} frame(s) for {} viewpoint(s): give one frame per viewpoint",
-                a.key_frames.len(),
-                names.len()
-            )));
-        }
-        if a.key_frames.windows(2).any(|w| w[1] <= w[0]) {
-            return Err(invalid(
-                "key_frames must increase from one viewpoint to the next",
-            ));
-        }
-        let first = i64::from(a.key_frames[0]);
-        let last = i64::from(*a.key_frames.last().unwrap());
-        let s = a.frame_start.map(i64::from).unwrap_or(first).min(first);
-        let e = a.frame_end.map(i64::from).unwrap_or(last).max(last);
-        if e - s + 1 > MAX_FRAMES {
-            return Err(invalid(format!(
-                "{} frames is more than one camera path may key ({MAX_FRAMES})",
-                e - s + 1
-            )));
-        }
-        (s, e, a.key_frames.clone())
-    };
-    if frames.windows(2).any(|w| w[1] <= w[0]) {
-        return Err(invalid(format!(
-            "{} viewpoints do not fit in frames {start}-{end}: give more frames",
-            names.len()
-        )));
-    }
+    let (start, end, frames) = viewpoint_frames(a, start, names.len()).map_err(invalid)?;
     Ok(ViewpointPlan {
         start,
         end,
@@ -597,6 +656,8 @@ fn viewpoints(
         let rows: Vec<Vec<f64>> = serde_json::from_value(vp["matrix_world"].clone())
             .map_err(|_| invalid("a saved viewpoint has no valid matrix_world"))?;
         cam.setattr("matrix_world", matrix.call1((rows,))?)?;
+        // A camera's scale shows nowhere and is never keyed: keep it at 1.
+        cam.setattr("scale", vec![1.0, 1.0, 1.0])?;
         update(py);
         // Keep each rotation within a half turn of the previous one.
         let euler = cam.g("rotation_euler")?.call_method0("copy")?;
@@ -693,7 +754,7 @@ fn plan_curve(py: Python<'_>, a: &AnimateArgs, start: i64) -> Result<CurvePlan, 
             curves()?
         )));
     }
-    let (s, e) = range(a, start, 120)?;
+    let (s, e) = range(a, start, 120).map_err(invalid)?;
     Ok(CurvePlan {
         start: s,
         end: e,
@@ -771,13 +832,7 @@ fn curve(
     let all = path_obj.path("data.splines")?;
     let splines = all.len()?;
     let (length, cyclic) = match all.each()?.first() {
-        Some(first) => (
-            first
-                .call_method0("calc_length")
-                .and_then(|l| l.extract::<f64>())
-                .unwrap_or(0.0),
-            first.b("use_cyclic_u")?,
-        ),
+        Some(first) => (spline_length(first)?.0, first.b("use_cyclic_u")?),
         None => {
             return Err(invalid(format!(
                 "the curve '{}' has no spline to follow",
@@ -852,6 +907,143 @@ mod tests {
             },
         ] {
             assert!(!ok(bad.clone()), "{bad:?}");
+        }
+    }
+
+    fn frames(a: AnimateArgs, start: i64, default_len: i64) -> Result<(i64, i64), String> {
+        range(&a, start, default_len)
+    }
+
+    #[test]
+    fn path_frames_stay_inside_what_blender_plays() {
+        let with = |frames: Option<u32>, frame_end: Option<i32>| AnimateArgs {
+            frames,
+            frame_end,
+            ..Default::default()
+        };
+        assert_eq!(frames(with(Some(48), None), 1, 120), Ok((1, 48)));
+        assert_eq!(frames(with(None, None), 10, 120), Ok((10, 129)));
+        assert_eq!(frames(with(None, Some(40)), 1, 120), Ok((1, 40)));
+        assert_eq!(frames(with(Some(2), None), 0, 120), Ok((0, 1)));
+        assert_eq!(
+            frames(with(Some(2), None), FRAME_MAX - 1, 120),
+            Ok((FRAME_MAX - 1, FRAME_MAX))
+        );
+        for bad in [
+            frames(with(Some(0), None), 1, 120),
+            frames(with(Some(1), None), 1, 120),
+            frames(with(None, Some(1)), 1, 120),
+            frames(with(Some(48), None), -1, 120),
+            frames(with(Some(48), None), FRAME_MAX, 120),
+            frames(with(None, Some(-5)), 1, 120),
+            frames(with(None, Some(2_000_000_000)), 1, 120),
+            frames(with(Some(20_001), None), 1, 120),
+            frames(with(Some(u32::MAX), None), 1, 120),
+            frames(with(None, None), 2_000_000_000, 120),
+        ] {
+            assert!(bad.is_err(), "{bad:?}");
+        }
+        assert!(
+            frames(with(Some(20_001), None), 1, 120)
+                .unwrap_err()
+                .contains("more than")
+        );
+        assert!(
+            frames(with(None, Some(-5)), 1, 120)
+                .unwrap_err()
+                .contains("frame_end")
+        );
+    }
+
+    #[test]
+    fn viewpoint_frames_are_checked_too() {
+        let keyed = |key_frames: Vec<i32>| AnimateArgs {
+            key_frames,
+            ..Default::default()
+        };
+        let ok = viewpoint_frames(&AnimateArgs::default(), 1, 3).unwrap();
+        assert_eq!(ok, (1, 97, vec![1, 49, 97]));
+        let ok = viewpoint_frames(&keyed(vec![5, 30, 60]), 1, 3).unwrap();
+        assert_eq!(ok, (5, 60, vec![5, 30, 60]));
+        let wide = AnimateArgs {
+            frame_start: Some(1),
+            frame_end: Some(100),
+            ..keyed(vec![5, 30])
+        };
+        assert_eq!(viewpoint_frames(&wide, 1, 2).unwrap().0, 1);
+        assert_eq!(viewpoint_frames(&wide, 1, 2).unwrap().1, 100);
+        for (a, n) in [
+            (keyed(vec![5, 30]), 3),
+            (keyed(vec![30, 5]), 2),
+            (keyed(vec![5, 5]), 2),
+            (keyed(vec![-1, 5]), 2),
+            (keyed(vec![1, 1_048_575]), 2),
+            (keyed(vec![0, 100_000]), 2),
+            (AnimateArgs::default(), 1000),
+            (
+                AnimateArgs {
+                    frames: Some(3),
+                    ..Default::default()
+                },
+                5,
+            ),
+        ] {
+            assert!(viewpoint_frames(&a, 1, n).is_err(), "{a:?} {n}");
+        }
+    }
+
+    #[test]
+    fn fields_of_other_actions_and_clashing_lengths_are_refused() {
+        let orbit = CameraPathMode::Orbit;
+        assert!(check_fields(&AnimateArgs::default(), orbit).is_ok());
+        assert!(
+            check_fields(
+                &AnimateArgs {
+                    frames: Some(48),
+                    ..Default::default()
+                },
+                orbit
+            )
+            .is_ok()
+        );
+        for bad in [
+            AnimateArgs {
+                target: Some("object:Cube".into()),
+                ..Default::default()
+            },
+            AnimateArgs {
+                interpolation: Some("LINEAR".into()),
+                ..Default::default()
+            },
+            AnimateArgs {
+                fps: Some(24.0),
+                ..Default::default()
+            },
+            AnimateArgs {
+                frame: Some(3),
+                ..Default::default()
+            },
+            AnimateArgs {
+                path: Some("location".into()),
+                ..Default::default()
+            },
+            AnimateArgs {
+                frames: Some(10),
+                frame_end: Some(20),
+                ..Default::default()
+            },
+            AnimateArgs {
+                frames: Some(10),
+                key_frames: vec![1, 5],
+                ..Default::default()
+            },
+        ] {
+            let mode = if bad.key_frames.is_empty() {
+                orbit
+            } else {
+                CameraPathMode::Viewpoints
+            };
+            assert!(check_fields(&bad, mode).is_err(), "{bad:?}");
         }
     }
 }
