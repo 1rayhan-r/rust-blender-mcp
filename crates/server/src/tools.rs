@@ -480,7 +480,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Import a 3D file (glTF/GLB, FBX, OBJ, STL, PLY, USD, Alembic, SVG) or append the objects of a .blend. Reports what was added. One undo step."
+        description = "Import a 3D file (glTF/GLB, FBX, OBJ, STL, PLY, USD, Alembic, SVG) or append/link selective objects or collections from a .blend (supports link=true, objects/collections glob filters, and destination collection). Reports what was added. One undo step."
     )]
     async fn import(
         &self,
@@ -560,7 +560,7 @@ impl BlenderServer {
                 let op = match fetched.kind {
                     AssetKind::Model => Op::Import(ImportArgs {
                         path: path_of("model").unwrap_or_default(),
-                        options: Default::default(),
+                        ..Default::default()
                     }),
                     kind => {
                         let mut files = serde_json::Map::new();
