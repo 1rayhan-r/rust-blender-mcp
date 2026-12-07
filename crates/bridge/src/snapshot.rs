@@ -5,8 +5,13 @@ use crate::px::{Obj, Px, bpy, foreach_get_bool, foreach_get_f32, foreach_get_i32
 use pyo3::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 
-/// Above this many objects only names and types are tracked.
-const FULL_DETAIL_LIMIT: usize = 20_000;
+/// Up to this many objects everything is tracked: geometry counts, data,
+/// parent, modifiers and materials need several Blender wrappers per object,
+/// which costs about 3 us per object on each side of a call.
+const FULL_DETAIL_LIMIT: usize = 2_000;
+/// Up to this many only names, types, transforms and visibility are tracked,
+/// all read in bulk; above it only names and types.
+const TRANSFORM_LIMIT: usize = 20_000;
 const MAX_LINES: usize = 40;
 
 const ID_KINDS: &[(&str, &str)] = &[
@@ -51,7 +56,15 @@ pub struct Snap {
     pub active: String,
     pub mode: String,
     pub frame: i64,
-    pub detailed: bool,
+    pub level: Detail,
+}
+
+/// How much of each object a snapshot holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Detail {
+    Full,
+    Transforms,
+    Names,
 }
 
 fn triple(buf: &[f32], i: usize) -> [f32; 3] {
@@ -67,10 +80,16 @@ pub fn take(py: Python<'_>) -> PyResult<Snap> {
     let data = bpy.g("data")?;
     let coll = data.g("objects")?;
     let n = coll.len()?;
-    let detailed = n <= FULL_DETAIL_LIMIT;
+    let level = if n <= FULL_DETAIL_LIMIT {
+        Detail::Full
+    } else if n <= TRANSFORM_LIMIT {
+        Detail::Transforms
+    } else {
+        Detail::Names
+    };
     let uids = foreach_get_i32(&coll, "session_uid", n)?;
     let mut objs = HashMap::with_capacity(n);
-    if detailed {
+    if level != Detail::Names {
         let loc = foreach_get_f32(&coll, "location", n * 3)?;
         let rot = foreach_get_f32(&coll, "rotation_euler", n * 3)?;
         let scale = foreach_get_f32(&coll, "scale", n * 3)?;
@@ -78,6 +97,22 @@ pub fn take(py: Python<'_>) -> PyResult<Snap> {
         let hidden = foreach_get_bool(&coll, "hide_viewport", n)?;
         for (i, o) in coll.each()?.iter().enumerate() {
             let kind = o.string("type")?;
+            if level == Detail::Transforms {
+                objs.insert(
+                    uids[i],
+                    ObjSnap {
+                        name: o.string("name")?,
+                        kind,
+                        loc: triple(&loc, i),
+                        rot: triple(&rot, i),
+                        scale: triple(&scale, i),
+                        dims: triple(&dims, i),
+                        hidden: hidden[i] != 0,
+                        ..Default::default()
+                    },
+                );
+                continue;
+            }
             let data = o.opt("data")?;
             let geo = match (&data, kind.as_str()) {
                 (Some(d), "MESH") => Some((d.g("vertices")?.len()?, d.g("polygons")?.len()?)),
@@ -151,7 +186,7 @@ pub fn take(py: Python<'_>) -> PyResult<Snap> {
             .path("scene.frame_current")
             .and_then(|f| f.extract())
             .unwrap_or(0),
-        detailed,
+        level,
     })
 }
 
@@ -290,10 +325,14 @@ pub fn diff(a: &Snap, b: &Snap) -> Option<String> {
     if lines.is_empty() {
         return None;
     }
-    if !b.detailed {
-        lines.push(format!(
-            "(over {FULL_DETAIL_LIMIT} objects: only additions, removals and renames are tracked)"
-        ));
+    match b.level {
+        Detail::Full => {}
+        Detail::Transforms => lines.push(format!(
+            "(over {FULL_DETAIL_LIMIT} objects: geometry, data, parents, modifiers and materials are not tracked)"
+        )),
+        Detail::Names => lines.push(format!(
+            "(over {TRANSFORM_LIMIT} objects: only additions, removals and renames are tracked)"
+        )),
     }
     if lines.len() > MAX_LINES {
         let extra = lines.len() - MAX_LINES;
