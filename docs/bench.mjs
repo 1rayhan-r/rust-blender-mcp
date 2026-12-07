@@ -1,6 +1,7 @@
 // Speed comparison with the Python server (mcp-for-blender), both driving the same Blender.
 // Start Blender with both add-ons running, then:
 //   BENCH_NAMES='{"exec":"exec","scene":"scene","shot":"look","shotArgs":{"view":"viewport"}}' node docs/bench.mjs rust run
+//   (rust only: add "object":"object","batch":"batch" to BENCH_NAMES for the typed and batch rows)
 //   BENCH_NAMES='{"exec":"execute_blender_code","scene":"get_scene_info","shot":"look","shotArgs":{"mode":"viewport"}}' node docs/bench.mjs python run
 import { spawn } from "node:child_process";
 import { performance } from "node:perf_hooks";
@@ -37,9 +38,20 @@ out.startup_ms = med(st); out.startup_all = st.map((x) => Math.round(x));
 const s = await ready();
 const call = async (name, args) => { const t = performance.now(); const r = await s.req("tools/call", { name, arguments: args }); const dt = performance.now() - t; if (r.error || r.result?.isError) throw new Error(name + ": " + JSON.stringify(r.error || r.result.content).slice(0, 300)); return [dt, r]; };
 const timeit = async (label, n, name, args) => { await call(name, typeof args === "function" ? args(-1) : args); const ts = []; const t = performance.now(); for (let i = 0; i < n; i++) ts.push((await call(name, typeof args === "function" ? args(i) : args))[0]); out[label] = { median_ms: med(ts), total_ms: performance.now() - t, n }; };
+// BENCH_HEADLESS=1: start a headless Blender through the rust server instead of using a running one (no viewport row).
+if (process.env.BENCH_HEADLESS) await call("session", { action: "launch", headless: true });
 await timeit("exec_trivial", 200, N.exec, { code: "x = 1 + 1" });
 await timeit("scene_info", 50, N.scene, N.sceneArgs || {});
 await timeit("build_100", 100, N.exec, (i) => ({ code: "import bpy\nme = bpy.data.meshes.new('B')\nme.from_pydata([(0,0,0),(1,0,0),(1,1,0),(0,1,0)], [], [(0,1,2,3)])\no = bpy.data.objects.new('Bench_" + which + "_' + str(" + i + "), me)\nbpy.context.scene.collection.objects.link(o)" }));
-await timeit("viewport", 10, N.shot, N.shotArgs || {});
+const clean = () => call(N.exec, { code: "import bpy\nfor o in [o for o in bpy.data.objects if o.name.startswith('Bench_')]:\n    bpy.data.objects.remove(o)" });
+if (N.batch) {
+  // The same 100 cubes as typed calls, one by one, and as one atomic batch (rust only), each on a clean scene.
+  await clean();
+  await timeit("typed_100", 100, N.object, (i) => ({ action: "create", kind: "cube", name: "Bench_typed_" + i }));
+  await clean();
+  const steps = Array.from({ length: 100 }, (_, i) => ({ op: "object", args: { action: "create", kind: "cube", name: "Bench_batch_" + i } }));
+  const t = performance.now(); await call(N.batch, { steps }); out.batch_100 = { total_ms: performance.now() - t, n: 100 };
+}
+if (!process.env.BENCH_HEADLESS) await timeit("viewport", 10, N.shot, N.shotArgs || {});
 await call(N.exec, { code: "import bpy\nfor o in [o for o in bpy.data.objects if o.name.startswith('Bench_')]:\n    bpy.data.objects.remove(o)" });
 console.log(JSON.stringify(out)); kill(s); process.exit(0);

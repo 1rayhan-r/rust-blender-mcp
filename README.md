@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-<p align="center"><b>Blender MCP, in Rust. 20x faster tool calls.</b></p>
+<p align="center"><b>Blender MCP, in Rust. 30x faster tool calls.</b></p>
 
 <p align="center">
   <a href="https://github.com/EL4CTEO/rust-blender-mcp/actions/workflows/ci.yml"><img src="https://github.com/EL4CTEO/rust-blender-mcp/actions/workflows/ci.yml/badge.svg" alt="ci"></a>
@@ -24,9 +24,9 @@
 
 ## Speed
 
-<p align="center"><img src="https://raw.githubusercontent.com/EL4CTEO/rust-blender-mcp/main/docs/speed.gif" width="760" alt="Startup 15 ms against 1.0 s, a line of Python 2.6 ms against 53 ms, reading the scene 0.3 ms against 53 ms, a viewport screenshot 50 ms against 424 ms"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/EL4CTEO/rust-blender-mcp/main/docs/speed.gif" width="760" alt="Startup 19 ms against 1.0 s, a line of Python 1.3 ms against 53 ms, reading the scene 0.25 ms against 53 ms, a viewport screenshot 50 ms against 424 ms, 100 objects built in 440 ms against 5.5 s, 100 cubes in one batch 246 ms against 540 ms as typed calls"></p>
 
-Measured against [mcp-for-blender](https://github.com/ahujasid/mcp-for-blender) 2.4.1 with both servers on the same Blender 5.3 (Windows 11). Reproduce it with [`docs/bench.mjs`](docs/bench.mjs).
+Measured against [mcp-for-blender](https://github.com/ahujasid/mcp-for-blender) 2.4.1 with both servers on the same Blender 5.3 (Windows 11). Reproduce it with [`docs/bench.mjs`](docs/bench.mjs); the chart is drawn by [`docs/speed_chart.py`](docs/speed_chart.py). Startup, scripts, scene reads and building were re-measured for this release on a headless Blender; the screenshot and Python server rows are from the earlier run.
 
 ## Install
 
