@@ -2,6 +2,11 @@
 //! model can check its own work. Works with or without a window.
 
 use crate::error::{OpResult, invalid};
+use crate::ops::look_sheets::{
+    MAX_SHEET_VIEWS, apply_viewpoint, axes_matrix, camera_info, effective_view, overlay_photo,
+    overlay_report, pose_lens, section_frame, viewpoint_colors,
+};
+use crate::ops::stage::{look_at, read_viewpoints};
 use crate::px::{Obj, Px, Saved, bpy, num};
 use crate::{ctx, kwargs, lookup, runtime};
 use bmcp_proto::{Blob, LookArgs, LookView, Reply, Shading};
@@ -125,9 +130,9 @@ pub fn pick_targets<'py>(
     Ok(out)
 }
 
-struct TempCamera<'py> {
-    object: Obj<'py>,
-    data: Obj<'py>,
+pub(crate) struct TempCamera<'py> {
+    pub(crate) object: Obj<'py>,
+    pub(crate) data: Obj<'py>,
 }
 
 impl<'py> TempCamera<'py> {
@@ -566,15 +571,16 @@ fn shoot<'py>(
     let bpy = bpy(py)?;
     let background: bool = bpy.path("app.background")?.extract()?;
     let size = a.size.unwrap_or(512).clamp(128, 1536) as i64;
+    let view = effective_view(a).map_err(invalid)?;
     let crop = a.crop.map(check_crop).transpose()?;
     let clip = a.clip.map(check_clip).transpose()?;
-    let framed = matches!(
-        a.view,
-        LookView::Camera | LookView::Angles | LookView::Frames
+    let framed = !matches!(
+        view,
+        LookView::Viewport | LookView::Image | LookView::Compare
     );
     if !framed && (a.labels || crop.is_some() || clip.is_some()) {
         return Err(invalid(
-            "labels, crop and clip work with view=camera, angles or frames",
+            "labels, crop and clip work with view=camera, angles, frames, viewpoints, cameras, pose or section",
         ));
     }
     let Scratch {
@@ -591,9 +597,14 @@ fn shoot<'py>(
     // Stored images keep their alpha, so they go out as PNG. Views of the
     // scene are opaque: JPEG is what the client receives anyway, and Blender
     // writes it faster.
-    let as_png = matches!(a.view, LookView::Image | LookView::Compare);
+    let as_png = matches!(view, LookView::Image | LookView::Compare);
     saved.set(&image, "file_format", if as_png { "PNG" } else { "JPEG" })?;
-    saved.try_set(&image, "color_mode", "RGB");
+    // Statistics leave transparent pixels out, so the picture keeps its alpha.
+    saved.try_set(
+        &image,
+        "color_mode",
+        if as_png && a.stats { "RGBA" } else { "RGB" },
+    );
     if as_png {
         saved.try_set(&image, "compression", 15);
     } else {
@@ -602,7 +613,7 @@ fn shoot<'py>(
     saved.set(&render, "resolution_percentage", 100)?;
     saved.set(&render, "use_file_extension", true)?;
     saved.try_set(&render, "film_transparent", false);
-    let viewport = a.view == LookView::Viewport;
+    let viewport = view == LookView::Viewport;
     // The node-based diagnostics need a render engine that runs materials.
     let shaded = matches!(
         a.shading,
@@ -735,7 +746,7 @@ fn shoot<'py>(
 
     if as_png {
         let png = std::path::PathBuf::from(format!("{stem_s}.png"));
-        if a.view == LookView::Compare {
+        if view == LookView::Compare {
             if a.targets.len() != 2 {
                 return Err(invalid(
                     "view=compare needs exactly two targets: the image names or image files to compare, [left, right]",
@@ -834,7 +845,9 @@ fn shoot<'py>(
     let mut label_targets: Vec<Obj<'py>> = Vec::new();
 
     let mut summary;
-    match a.view {
+    // The picture an overlay goes under.
+    let mut overlay_view: Option<&str> = None;
+    match view {
         LookView::Image | LookView::Compare => unreachable!("handled above"),
         LookView::Viewport => {
             set_scene_aspect(saved)?;
@@ -871,26 +884,278 @@ fn shoot<'py>(
                 )?;
             }
             capture("camera")?;
+            if let Some(cam) = scene.opt("camera")? {
+                data.insert("camera".into(), camera_info(&cam)?);
+            }
+            overlay_view = Some("camera");
             summary = format!("Scene camera at frame {}.", scene.i("frame_current")?);
+        }
+        LookView::Pose => {
+            let pose = a.pose.as_ref().expect("checked by effective_view");
+            let lens = pose_lens(pose).map_err(invalid)?;
+            let cam = TempCamera::new(py, scene)?;
+            saved.set(scene, "camera", &cam.object)?;
+            let cam = camera.insert(cam);
+            cam.object
+                .setattr("matrix_world", look_at(py, pose.eye, pose.target)?)?;
+            cam.data.setattr("lens", lens)?;
+            clip_temp(cam)?;
+            set_scene_aspect(saved)?;
+            if a.labels || a.shading == Shading::Wireframe {
+                label_targets = pick_targets(py, &a.targets)?;
+            }
+            if a.shading == Shading::Wireframe
+                && let Some(b) = bounds(py, &label_targets)?
+            {
+                let s = b.size();
+                let skipped = add_wires(scene, s[0].max(s[1]).max(s[2]), wires)?;
+                if skipped > 0 {
+                    note.push_str(&format!(" {skipped} very dense mesh(es) are shown solid."));
+                }
+            }
+            if a.labels {
+                Projector::new(py, &render, crop_box)?.project(
+                    py,
+                    scene,
+                    &label_targets,
+                    "pose",
+                    &mut labels,
+                )?;
+            }
+            capture("pose")?;
+            let mut info = camera_info(&cam.object)?;
+            info["name"] = serde_json::Value::Null;
+            data.insert("camera".into(), info);
+            data.insert(
+                "pose".into(),
+                serde_json::json!({"eye": pose.eye, "target": pose.target, "lens": lens}),
+            );
+            overlay_view = Some("pose");
+            summary = format!(
+                "Free view from ({}, {}, {}) towards ({}, {}, {}) at {} mm; no scene camera moved.",
+                num(pose.eye[0]),
+                num(pose.eye[1]),
+                num(pose.eye[2]),
+                num(pose.target[0]),
+                num(pose.target[1]),
+                num(pose.target[2]),
+                num(lens)
+            );
+        }
+        LookView::Section => {
+            let section = a.section.as_ref().expect("checked by effective_view");
+            let targets = pick_targets(py, &a.targets)?;
+            if a.isolate && !a.targets.is_empty() {
+                isolate(scene, &targets, saved, offscreen)?;
+            }
+            let corners = bounds(py, &targets)?.map(|b| b.corners).unwrap_or_default();
+            let f = section_frame(&corners, section.point, section.normal).map_err(invalid)?;
+            let cam = TempCamera::new(py, scene)?;
+            saved.set(scene, "camera", &cam.object)?;
+            let cam = camera.insert(cam);
+            cam.object.setattr(
+                "matrix_world",
+                axes_matrix(py, f.right, f.up, f.back, f.position)?,
+            )?;
+            cam.data.setattr("type", "ORTHO")?;
+            let (w, h) = (f.half_width.max(1e-3), f.half_height.max(1e-3));
+            let aspect = (w / h).clamp(0.25, 4.0);
+            fit(saved, aspect, 1.0)?;
+            // The longer side of the picture spans the scale: fit both.
+            cam.data.setattr(
+                "ortho_scale",
+                2.0 * w.max(h * aspect).max(h.max(w / aspect)) * 1.04,
+            )?;
+            cam.data.setattr("clip_start", f.near)?;
+            cam.data.setattr("clip_end", f.far)?;
+            if a.shading == Shading::Wireframe {
+                let skipped = add_wires(scene, 2.0 * w.max(h), wires)?;
+                if skipped > 0 {
+                    note.push_str(&format!(" {skipped} very dense mesh(es) are shown solid."));
+                }
+            }
+            if a.labels {
+                Projector::new(py, &render, crop_box)?.project(
+                    py,
+                    scene,
+                    &targets,
+                    "section",
+                    &mut labels,
+                )?;
+            }
+            capture("section")?;
+            let mut info = camera_info(&cam.object)?;
+            info["name"] = serde_json::Value::Null;
+            data.insert("camera".into(), info);
+            data.insert(
+                "section".into(),
+                serde_json::json!({
+                    "point": section.point,
+                    "normal": f.back,
+                    "width": (2.0 * w * 1e4).round() / 1e4,
+                    "height": (2.0 * h * 1e4).round() / 1e4,
+                    "depth": (f.depth * 1e4).round() / 1e4,
+                }),
+            );
+            summary = format!(
+                "Section through ({}, {}, {}) looking along -({}, {}, {}): {} x {} m across, {} m deep behind the plane (cut faces show open).",
+                num(section.point[0]),
+                num(section.point[1]),
+                num(section.point[2]),
+                num(f.back[0]),
+                num(f.back[1]),
+                num(f.back[2]),
+                num(2.0 * w),
+                num(2.0 * h),
+                num(f.depth)
+            );
+            label_targets = targets;
+        }
+        LookView::Viewpoints => {
+            let map = read_viewpoints(scene)?;
+            let available = || {
+                if map.is_empty() {
+                    "none saved: use stage viewpoint_action=save".to_string()
+                } else {
+                    map.keys().cloned().collect::<Vec<_>>().join(", ")
+                }
+            };
+            let names: Vec<String> = if a.targets.is_empty() {
+                let mut all: Vec<String> = map.keys().cloned().collect();
+                all.sort();
+                all
+            } else {
+                a.targets.clone()
+            };
+            if names.is_empty() {
+                return Err(invalid(format!("no viewpoints to show ({})", available())));
+            }
+            if names.len() > MAX_SHEET_VIEWS {
+                return Err(invalid(format!(
+                    "{} viewpoints is more than one sheet holds ({MAX_SHEET_VIEWS}); name the ones to show in targets",
+                    names.len()
+                )));
+            }
+            for n in &names {
+                if !map.contains_key(n) {
+                    return Err(invalid(format!("no viewpoint '{n}' ({})", available())));
+                }
+            }
+            sheet_scenery(py, a, scene, &mut label_targets, wires, &mut note)?;
+            let cam = TempCamera::new(py, scene)?;
+            saved.set(scene, "camera", &cam.object)?;
+            let cam = camera.insert(cam);
+            let mut views = Vec::new();
+            for name in &names {
+                let vp = &map[name];
+                apply_viewpoint(py, &cam.object, &cam.data, name, vp)?;
+                clip_temp(cam)?;
+                let (w, h) = (
+                    vp["resolution_x"].as_f64().unwrap_or(1920.0),
+                    vp["resolution_y"].as_f64().unwrap_or(1080.0),
+                );
+                fit(saved, w.max(1.0), h.max(1.0))?;
+                if a.shading == Shading::Rendered {
+                    viewpoint_colors(scene, saved, vp);
+                }
+                if a.labels {
+                    Projector::new(py, &render, crop_box)?.project(
+                        py,
+                        scene,
+                        &label_targets,
+                        name,
+                        &mut labels,
+                    )?;
+                }
+                capture(name)?;
+                let mut info = camera_info(&cam.object)?;
+                info["name"] = vp["camera"].clone();
+                views.push(serde_json::json!({
+                    "label": name,
+                    "camera": info,
+                    "resolution": [vp["resolution_x"], vp["resolution_y"]],
+                }));
+                if runtime::cancelled() {
+                    break;
+                }
+            }
+            data.insert("views".into(), views.into());
+            summary = format!(
+                "{} saved viewpoint(s) on one sheet: {}. No camera in the scene moved.",
+                names.len(),
+                names.join(", ")
+            );
+        }
+        LookView::Cameras => {
+            let cams: Vec<Obj<'py>> = if a.targets.is_empty() {
+                let mut all: Vec<(String, Obj<'py>)> = scene
+                    .g("objects")?
+                    .each()?
+                    .into_iter()
+                    .filter(|o| o.string("type").is_ok_and(|t| t == "CAMERA"))
+                    .filter_map(|o| Some((o.string("name").ok()?, o)))
+                    .collect();
+                all.sort_by(|x, y| x.0.cmp(&y.0));
+                all.into_iter().map(|(_, o)| o).collect()
+            } else {
+                let found = lookup::objects(py, &a.targets)?;
+                for o in &found {
+                    let kind = o.string("type")?;
+                    if kind != "CAMERA" {
+                        return Err(invalid(format!(
+                            "'{}' is a {kind}, not a camera; targets of view=cameras name cameras",
+                            o.string("name")?
+                        )));
+                    }
+                }
+                found
+            };
+            if cams.is_empty() {
+                return Err(invalid(
+                    "the scene has no cameras; add one or use view=angles or pose",
+                ));
+            }
+            if cams.len() > MAX_SHEET_VIEWS {
+                return Err(invalid(format!(
+                    "{} cameras is more than one sheet holds ({MAX_SHEET_VIEWS}); name the ones to show in targets",
+                    cams.len()
+                )));
+            }
+            sheet_scenery(py, a, scene, &mut label_targets, wires, &mut note)?;
+            set_scene_aspect(saved)?;
+            let mut views = Vec::new();
+            let mut names = Vec::new();
+            for cam in &cams {
+                let name = cam.string("name")?;
+                saved.set(scene, "camera", cam)?;
+                clip_scene_camera(saved)?;
+                if a.labels {
+                    Projector::new(py, &render, crop_box)?.project(
+                        py,
+                        scene,
+                        &label_targets,
+                        &name,
+                        &mut labels,
+                    )?;
+                }
+                capture(&name)?;
+                views.push(serde_json::json!({"label": name, "camera": camera_info(cam)?}));
+                names.push(name);
+                if runtime::cancelled() {
+                    break;
+                }
+            }
+            data.insert("views".into(), views.into());
+            summary = format!(
+                "{} camera(s) on one sheet: {}. The scene camera is unchanged.",
+                names.len(),
+                names.join(", ")
+            );
         }
         LookView::Angles | LookView::Frames => {
             let targets = pick_targets(py, &a.targets)?;
             if a.isolate && !a.targets.is_empty() {
-                let keep: Vec<String> = targets
-                    .iter()
-                    .filter_map(|t| t.string("name").ok())
-                    .collect();
-                for o in scene.g("objects")?.each()? {
-                    if !keep.contains(&o.string("name")?)
-                        && !matches!(o.string("type")?.as_str(), "LIGHT" | "CAMERA")
-                    {
-                        saved.set(&o, "hide_render", true)?;
-                        // The offscreen drawing follows the viewport's flag.
-                        if offscreen {
-                            saved.set(&o, "hide_viewport", true)?;
-                        }
-                    }
-                }
+                isolate(scene, &targets, saved, offscreen)?;
             }
             let Some(b) = bounds(py, &targets)? else {
                 return Err(invalid(
@@ -958,6 +1223,7 @@ fn shoot<'py>(
                     a.frames.iter().map(|f| *f as i64).collect()
                 };
                 let own_camera = !scene.g("camera")?.is_none();
+                let mut frame_cameras = Vec::new();
                 if own_camera {
                     set_scene_aspect(saved)?;
                     clip_scene_camera(saved)?;
@@ -986,10 +1252,18 @@ fn shoot<'py>(
                         p.project(py, scene, &targets, &label, &mut labels)?;
                     }
                     capture(&label)?;
+                    if let Some(cam) = scene.opt("camera")? {
+                        let mut info = camera_info(&cam)?;
+                        if !own_camera {
+                            info["name"] = serde_json::Value::Null;
+                        }
+                        frame_cameras.push(serde_json::json!({"frame": f, "camera": info}));
+                    }
                     if runtime::cancelled() {
                         break;
                     }
                 }
+                data.insert("frames".into(), frame_cameras.into());
                 summary = format!(
                     "Frames {} through {}.",
                     frames
@@ -1006,6 +1280,25 @@ fn shoot<'py>(
             }
             label_targets = targets;
         }
+    }
+    if let (Some(path), Some(under)) = (&a.overlay, overlay_view) {
+        let frame = [render.i("resolution_x")?, render.i("resolution_y")?];
+        let png = std::path::PathBuf::from(format!("{stem_s}_overlay.png"));
+        let (bytes, photo) = overlay_photo(py, scene, saved, path, &png)?;
+        let (mut report, warning) = overlay_report(a, photo, frame);
+        report["view"] = under.into();
+        if let Some(w) = warning {
+            note.push(' ');
+            note.push_str(&w);
+        } else {
+            note.push_str(&format!(" Laid over {path} ({}x{}).", photo[0], photo[1]));
+        }
+        data.insert("overlay".into(), report);
+        blobs.push(Blob {
+            name: "overlay".into(),
+            mime: "image/png".into(),
+            bytes,
+        });
     }
     if let Some(c) = crop {
         let full = [render.i("resolution_x")?, render.i("resolution_y")?];
@@ -1051,6 +1344,58 @@ fn shoot<'py>(
     })
 }
 
+/// Hides everything but the targets (and lights and cameras) from the
+/// capture.
+fn isolate<'py>(
+    scene: &Obj<'py>,
+    targets: &[Obj<'py>],
+    saved: &mut Saved<'py>,
+    offscreen: bool,
+) -> PyResult<()> {
+    let keep: Vec<String> = targets
+        .iter()
+        .filter_map(|t| t.string("name").ok())
+        .collect();
+    for o in scene.g("objects")?.each()? {
+        if !keep.contains(&o.string("name")?)
+            && !matches!(o.string("type")?.as_str(), "LIGHT" | "CAMERA")
+        {
+            saved.set(&o, "hide_render", true)?;
+            // The offscreen drawing follows the viewport's flag.
+            if offscreen {
+                saved.set(&o, "hide_viewport", true)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// For sheets whose targets name views: the objects to label are all the
+/// visible ones, and a wireframe sheet gets its struts sized to them.
+fn sheet_scenery<'py>(
+    py: Python<'py>,
+    a: &LookArgs,
+    scene: &Obj<'py>,
+    label_targets: &mut Vec<Obj<'py>>,
+    wires: &mut Vec<Obj<'py>>,
+    note: &mut String,
+) -> Result<(), crate::error::OpErr> {
+    if !(a.labels || a.shading == Shading::Wireframe) {
+        return Ok(());
+    }
+    *label_targets = pick_targets(py, &[])?;
+    if a.shading == Shading::Wireframe
+        && let Some(b) = bounds(py, label_targets)?
+    {
+        let s = b.size();
+        let skipped = add_wires(scene, s[0].max(s[1]).max(s[2]), wires)?;
+        if skipped > 0 {
+            note.push_str(&format!(" {skipped} very dense mesh(es) are shown solid."));
+        }
+    }
+    Ok(())
+}
+
 /// Image datablocks or files, written out as PNG tiles.
 fn show_images<'py>(
     py: Python<'py>,
@@ -1080,6 +1425,8 @@ fn show_images<'py>(
     let png_s = png.to_string_lossy().replace('\\', "/");
     let mut blobs = Vec::new();
     let mut lines = Vec::new();
+    // With stats, one entry per picture; the server measures the pixels.
+    let mut stats = Vec::new();
     for t in &a.targets {
         let mut img = images.call_method1("get", (t.as_str(),))?;
         let mut loaded = false;
@@ -1130,6 +1477,18 @@ fn show_images<'py>(
                 ""
             }
         );
+        if a.stats {
+            stats.push(serde_json::json!({
+                "image": name,
+                "size": [size.first().copied().unwrap_or(0), size.get(1).copied().unwrap_or(0)],
+                "channels": img.i("channels").unwrap_or(0),
+                "colorspace": img
+                    .path("colorspace_settings.name")
+                    .and_then(|c| c.extract::<String>())
+                    .unwrap_or_default(),
+                "float": img.b("is_float").unwrap_or(false),
+            }));
+        }
         if loaded {
             let _ = images.call_method1("remove", (&img,));
         }
@@ -1143,7 +1502,7 @@ fn show_images<'py>(
     }
     Ok(Reply {
         text: lines.join("\n"),
-        data: None,
+        data: a.stats.then(|| serde_json::json!({"stats": stats})),
         blobs,
     })
 }

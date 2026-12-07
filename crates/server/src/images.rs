@@ -84,7 +84,7 @@ fn to_jpeg(img: &RgbImage, quality: u8) -> anyhow::Result<Vec<u8>> {
 
 /// Drops the alpha channel by compositing over a grey checkerboard, so a
 /// render with a transparent background does not come out as black.
-fn flatten(img: DynamicImage) -> RgbImage {
+pub(crate) fn flatten(img: DynamicImage) -> RgbImage {
     if !img.color().has_alpha() {
         return img.to_rgb8();
     }
@@ -122,12 +122,16 @@ fn fit(img: RgbImage, max_side: u32) -> RgbImage {
         .to_rgb8()
 }
 
+/// Columns and rows of the near-square grid that holds n tiles.
+pub fn sheet_grid(n: u32) -> (u32, u32) {
+    let cols = (f64::from(n.max(1))).sqrt().ceil() as u32;
+    (cols, n.max(1).div_ceil(cols))
+}
+
 /// Lays labelled tiles out on a near-square grid. Returns JPEG bytes.
 pub fn contact_sheet(tiles: &[(String, Vec<u8>)], max_side: u32) -> anyhow::Result<Vec<u8>> {
     anyhow::ensure!(!tiles.is_empty(), "no views to compose");
-    let n = tiles.len() as u32;
-    let cols = (n as f64).sqrt().ceil() as u32;
-    let rows = n.div_ceil(cols);
+    let (cols, rows) = sheet_grid(tiles.len() as u32);
     let (mut width, mut height) = (1, 1);
     for (_, bytes) in tiles {
         let (w, h) = ImageReader::new(Cursor::new(bytes))
@@ -176,7 +180,7 @@ pub fn contact_sheet(tiles: &[(String, Vec<u8>)], max_side: u32) -> anyhow::Resu
     to_jpeg(&fit(sheet, max_side), 88)
 }
 
-fn to_png(img: &RgbImage) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn to_png(img: &RgbImage) -> anyhow::Result<Vec<u8>> {
     let mut out = Cursor::new(Vec::new());
     img.write_to(&mut out, image::ImageFormat::Png)?;
     Ok(out.into_inner())
@@ -359,6 +363,8 @@ pub fn look_overlays(
     let Some(Value::Object(map)) = data else {
         return Ok(None);
     };
+    // Overlay and stats come first: labels go on the composited picture.
+    let review = crate::review::look_review(tiles, map)?;
     if map.contains_key("compare") {
         anyhow::ensure!(tiles.len() == 2, "compare needs two images");
         let (metrics, png) = compare(
@@ -416,7 +422,7 @@ pub fn look_overlays(
             }
         }
     }
-    Ok(None)
+    Ok(review)
 }
 
 /// Shrinks one image for preview. Returns JPEG bytes.
@@ -523,6 +529,44 @@ mod tests {
         let small = preview(&tile, 20).unwrap();
         let decoded = image::load_from_memory(&small).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (20, 15));
+    }
+
+    #[test]
+    fn sheets_lay_views_on_a_near_square_labelled_grid() {
+        assert_eq!(sheet_grid(1), (1, 1));
+        assert_eq!(sheet_grid(3), (2, 2));
+        assert_eq!(sheet_grid(4), (2, 2));
+        assert_eq!(sheet_grid(5), (3, 2));
+        assert_eq!(sheet_grid(24), (5, 5));
+        // Three viewpoints of different shapes: wide, tall and square.
+        let tile = |w, h| {
+            png(DynamicImage::ImageRgb8(RgbImage::from_pixel(
+                w,
+                h,
+                Rgb([10, 120, 200]),
+            )))
+        };
+        let tiles = vec![
+            ("HERO".to_string(), tile(160, 90)),
+            ("KITCHEN".to_string(), tile(90, 160)),
+            ("TOP".to_string(), tile(100, 100)),
+        ];
+        let sheet = contact_sheet(&tiles, 4096).unwrap();
+        let img = image::load_from_memory(&sheet).unwrap().to_rgb8();
+        // Two columns of cells as wide as the widest tile, two rows as tall
+        // as the tallest one plus its label bar.
+        assert_eq!(img.width(), 2 * (160 + 4) + 4);
+        assert_eq!(img.height(), 2 * (160 + BAR + 4) + 4);
+        // Each of the three cells has a label (light pixels in its bar);
+        // the fourth cell stays empty.
+        let lit = |x0: u32, y0: u32| {
+            (y0..y0 + BAR)
+                .flat_map(|y| (x0..x0 + 160).map(move |x| (x, y)))
+                .any(|(x, y)| img.get_pixel(x, y).0[0] > 180)
+        };
+        let (cw, ch) = (164, 160 + BAR + 4);
+        assert!(lit(4, 4) && lit(4 + cw, 4) && lit(4, 4 + ch));
+        assert!(!lit(4 + cw, 4 + ch));
     }
 
     #[test]

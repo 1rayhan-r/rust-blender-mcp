@@ -716,7 +716,7 @@ pub fn import(py: Python<'_>, a: &ImportArgs) -> OpResult {
     Ok(Reply::text(format!("Imported {}.", a.path)))
 }
 
-fn require_blend(path: &Option<String>) -> Result<&str, OpErr> {
+pub(crate) fn require_blend(path: &Option<String>) -> Result<&str, OpErr> {
     let p = path
         .as_deref()
         .ok_or_else(|| invalid("this action needs a path"))?;
@@ -1236,6 +1236,7 @@ pub fn file(py: Python<'_>, a: &FileArgs) -> OpResult {
         FileAction::Validate => validate(py, a, &current),
         FileAction::Export => export(py, &a.to_export()),
         FileAction::Import => import(py, &a.to_import()),
+        FileAction::Diff => crate::ops::filediff::run(py, a),
     }
 }
 
@@ -1375,6 +1376,17 @@ const COLD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 /// Opens `path` in a separate, factory-default background Blender with
 /// scripts in the file disabled and returns what COLD_PROBE reported.
 fn cold_reopen(py: Python<'_>, path: &str) -> Result<Value, String> {
+    cold_run(py, path, COLD_PROBE, "BMCP_VALIDATE ")
+}
+
+/// Opens `path` like cold_reopen, runs `probe` there and returns the JSON
+/// the probe printed on a line starting with `marker`.
+pub(crate) fn cold_run(
+    py: Python<'_>,
+    path: &str,
+    probe: &str,
+    marker: &str,
+) -> Result<Value, String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     use std::time::Instant;
@@ -1387,7 +1399,7 @@ fn cold_reopen(py: Python<'_>, path: &str) -> Result<Value, String> {
     let mut child = Command::new(&binary)
         .args(["--background", "--factory-startup", "--disable-autoexec"])
         .arg(path)
-        .args(["--python-exit-code", "1", "--python-expr", COLD_PROBE])
+        .args(["--python-exit-code", "1", "--python-expr", probe])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1452,7 +1464,7 @@ fn cold_reopen(py: Python<'_>, path: &str) -> Result<Value, String> {
     };
     let report = stdout
         .lines()
-        .find_map(|l| l.strip_prefix("BMCP_VALIDATE "))
+        .find_map(|l| l.strip_prefix(marker))
         .and_then(|j| serde_json::from_str::<Value>(j).ok());
     match report {
         Some(mut report) if status.success() => {

@@ -50,6 +50,29 @@ fn walk(v: &mut Value) {
             {
                 map.insert("type".into(), kind);
             }
+            // The same for a referenced type: `anyOf: [X, null]` is just X.
+            if let Some(Value::Array(options)) = map.get("anyOf")
+                && let [first, second] = options.as_slice()
+            {
+                let is_null = |v: &Value| {
+                    v.as_object().is_some_and(|o| {
+                        o.len() == 1 && o.get("type").and_then(Value::as_str) == Some("null")
+                    })
+                };
+                let kept = if is_null(second) {
+                    Some(first)
+                } else if is_null(first) {
+                    Some(second)
+                } else {
+                    None
+                };
+                if let Some(Value::Object(inner)) = kept.cloned()
+                    && inner.keys().all(|k| !map.contains_key(k))
+                {
+                    map.remove("anyOf");
+                    map.extend(inner);
+                }
+            }
             if let Some(Value::String(text)) = map.get_mut("description") {
                 *text = one_line(text);
             }
@@ -161,5 +184,28 @@ mod tests {
         );
         assert_eq!(schema["properties"]["d"]["default"], true);
         assert_eq!(schema["properties"]["m"]["default"], "a");
+    }
+
+    #[test]
+    fn an_optional_reference_is_just_the_reference() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "pose": {"description": "Free view.", "anyOf": [{"$ref": "#/$defs/P"}, {"type": "null"}]},
+                "mode": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/M"}]},
+                "either": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+                "clash": {"type": "object", "anyOf": [{"type": "string"}, {"type": "null"}]}
+            }
+        });
+        compact(&mut schema);
+        let props = &schema["properties"];
+        assert_eq!(
+            props["pose"],
+            json!({"description": "Free view.", "$ref": "#/$defs/P"})
+        );
+        assert_eq!(props["mode"], json!({"$ref": "#/$defs/M"}));
+        // Real alternatives, and a key that would collide, stay as they are.
+        assert_eq!(props["either"]["anyOf"].as_array().unwrap().len(), 2);
+        assert!(props["clash"].get("anyOf").is_some());
     }
 }

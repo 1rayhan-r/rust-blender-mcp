@@ -2,6 +2,7 @@
 //! without writing a script.
 
 use crate::error::{OpErr, OpResult, invalid};
+use crate::ops::curve_spec;
 use crate::ops::io::{call_op, op_kwargs};
 use crate::ops::look::bounds;
 use crate::ops::measure::{Surfaces, clearance, depsgraph, j3, r6, tilt_deg, unit, world_points};
@@ -266,100 +267,262 @@ fn create_instance(py: Python<'_>, a: &ObjectArgs) -> OpResult {
     finish(py, &o, a, refs, &detail)
 }
 
-/// A curve object built from points in one spline.
+/// A curve object built from one spline (options.points) or several
+/// (options.splines), optionally swept along a profile, or the splines of an
+/// existing curve rebuilt in place (options.replace).
 fn create_curve(py: Python<'_>, a: &ObjectArgs) -> OpResult {
     let mut opts = a.options.clone();
-    let points: Vec<[f64; 3]> = match opts.remove("points") {
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|p| {
-                let f: Vec<f64> = p
-                    .as_array()
-                    .map(|v| v.iter().filter_map(|x| x.as_f64()).collect())
-                    .unwrap_or_default();
-                match f.as_slice() {
-                    [x, y] => Ok([*x, *y, 0.0]),
-                    [x, y, z] => Ok([*x, *y, *z]),
-                    _ => Err(invalid(format!(
-                        "options.points: each point is [x, y, z], got {p}"
-                    ))),
-                }
-            })
-            .collect::<Result<_, _>>()?,
-        _ => return Err(invalid("options.points: a list of [x, y, z] points")),
-    };
-    if points.len() < 2 {
-        return Err(invalid("options.points: a curve needs at least two points"));
-    }
-    let spline_type = match opts.remove("spline_type") {
-        None => "POLY".to_string(),
-        Some(Value::String(t)) => t.trim().to_uppercase(),
-        Some(other) => {
+    let spec = curve_spec::parse(&mut opts).map_err(invalid)?;
+    let bpy = bpy(py)?;
+    let objects = bpy.path("data.objects")?;
+    let name = a.name.clone().unwrap_or_else(|| "Curve".into());
+    let existing = if spec.replace {
+        if a.name.is_none() {
+            return Err(invalid(
+                "options.replace needs name: the curve object whose splines to rebuild",
+            ));
+        }
+        let o = objects.call_method1("get", (name.as_str(),))?;
+        if !o.is_none() && o.string("type")? != "CURVE" {
             return Err(invalid(format!(
-                "options.spline_type: POLY, BEZIER or NURBS, got {other}"
+                "'{name}' is a {}, not a curve; options.replace only rebuilds curve objects",
+                o.string("type")?
             )));
         }
+        (!o.is_none()).then_some(o)
+    } else {
+        None
     };
-    if !matches!(spline_type.as_str(), "POLY" | "BEZIER" | "NURBS") {
-        return Err(invalid(format!(
-            "unknown spline_type '{spline_type}' (POLY, BEZIER or NURBS)"
-        )));
-    }
-    let closed = match opts.remove("closed") {
-        None => false,
-        Some(Value::Bool(b)) => b,
-        Some(other) => {
-            return Err(invalid(format!(
-                "options.closed: true or false, got {other}"
-            )));
+    let profile = match &spec.profile {
+        Some(curve_spec::Profile::Object(p)) => {
+            let found = objects.call_method1("get", (p.as_str(),))?;
+            let is_curve = !found.is_none() && found.string("type")? == "CURVE";
+            let is_self = existing.as_ref().is_some_and(|e| e.is(&found));
+            if !is_curve || is_self {
+                let curves: Vec<String> = bpy
+                    .path("context.scene.objects")?
+                    .each()?
+                    .iter()
+                    .filter(|o| o.string("type").is_ok_and(|t| t == "CURVE"))
+                    .filter_map(|o| o.string("name").ok())
+                    .filter(|n| *n != name || existing.is_none())
+                    .collect();
+                return Err(invalid(format!(
+                    "options.profile '{p}' must be another curve object (its shape is swept along the splines). Curves: {}",
+                    if curves.is_empty() {
+                        "none".into()
+                    } else {
+                        curves.join(", ")
+                    }
+                )));
+            }
+            Some(found)
         }
+        _ => None,
     };
     object_mode(py)?;
     let refs = refs(py, a)?;
-    let bpy = bpy(py)?;
-    let name = a.name.clone().unwrap_or_else(|| "Curve".into());
-    let curve = bpy
-        .path("data.curves")?
-        .call_method1("new", (name.as_str(), "CURVE"))?;
-    curve.setattr("dimensions", "3D")?;
+    let (o, curve) = match &existing {
+        Some(o) => {
+            let curve = o.g("data")?;
+            curve.g("splines")?.call_method0("clear")?;
+            (o.clone(), curve)
+        }
+        None => {
+            let curve = bpy
+                .path("data.curves")?
+                .call_method1("new", (name.as_str(), "CURVE"))?;
+            curve.setattr("dimensions", "3D")?;
+            (
+                bpy.path("data.objects")?
+                    .call_method1("new", (name.as_str(), &curve))?,
+                curve,
+            )
+        }
+    };
     // bevel_depth, resolution_u and any other curve setting; set before the
-    // spline exists so that it inherits the resolution.
+    // splines exist so that they inherit the resolution.
     for (k, v) in &opts {
         assign(py, &curve, k, v)?;
     }
-    let spline = curve
-        .g("splines")?
-        .call_method1("new", (spline_type.as_str(),))?;
-    if spline_type == "BEZIER" {
-        let pts = spline.g("bezier_points")?;
-        pts.call_method1("add", (points.len() - 1,))?;
-        for (bp, p) in pts.each()?.iter().zip(&points) {
-            bp.setattr("co", p.to_vec())?;
-            bp.setattr("handle_left_type", "AUTO")?;
-            bp.setattr("handle_right_type", "AUTO")?;
+    match (&spec.profile, &profile) {
+        (_, Some(p)) => {
+            curve.setattr("bevel_mode", "OBJECT")?;
+            curve.setattr("bevel_object", p)?;
+        }
+        (Some(curve_spec::Profile::Depth(d)), None) => {
+            curve.setattr("bevel_mode", "ROUND")?;
+            curve.setattr("bevel_object", py.None())?;
+            curve.setattr("bevel_depth", *d)?;
+        }
+        _ => {}
+    }
+    for s in &spec.splines {
+        build_spline(&curve, s)?;
+    }
+    if existing.is_some() {
+        if a.location.is_some() || a.rotation.is_some() || a.scale.is_some() {
+            place(&o, a, false)?;
         }
     } else {
-        let pts = spline.g("points")?;
-        pts.call_method1("add", (points.len() - 1,))?;
-        for (sp, p) in pts.each()?.iter().zip(&points) {
-            sp.setattr("co", vec![p[0], p[1], p[2], 1.0])?;
+        link_new(py, &o, a, None)?;
+    }
+    let users = curve.i("users")?;
+    let mut reply = finish(py, &o, a, refs, "")?;
+    update(py);
+    let world_scale: Vec<f64> = o.g("matrix_world")?.call_method0("to_scale")?.extract()?;
+    let uniform = world_scale
+        .iter()
+        .all(|s| (s.abs() - world_scale[0].abs()).abs() < 1e-6);
+    let k = if uniform { world_scale[0].abs() } else { 1.0 };
+    let mut lengths = Vec::new();
+    let mut parts = Vec::new();
+    let mut approximate = false;
+    for (i, (sp, s)) in curve
+        .g("splines")?
+        .each()?
+        .iter()
+        .zip(&spec.splines)
+        .enumerate()
+    {
+        let (local, approx) = spline_length(sp)?;
+        approximate |= approx;
+        let length = local * k;
+        lengths.push(json!({
+            "index": i,
+            "type": s.kind,
+            "points": s.points.len(),
+            "closed": s.closed,
+            "length": (length * 1e6).round() / 1e6,
+        }));
+        parts.push(format!(
+            "#{i}: {} {} point(s){}, {} m",
+            s.points.len(),
+            s.kind,
+            if s.closed { ", closed" } else { "" },
+            num(length)
+        ));
+    }
+    let total: f64 = lengths.iter().filter_map(|l| l["length"].as_f64()).sum();
+    let mut text = if existing.is_some() {
+        format!(
+            "Rebuilt the splines of curve '{}' (transform, materials and modifiers kept)",
+            o.string("name")?
+        )
+    } else {
+        reply.text.trim_end_matches('.').to_string()
+    };
+    text.push_str(&format!(
+        ". {} spline(s), {} m in all: {}",
+        spec.splines.len(),
+        num(total),
+        parts.join("; ")
+    ));
+    match &spec.profile {
+        Some(curve_spec::Profile::Object(p)) => {
+            text.push_str(&format!(". Profile: '{p}' swept along them"))
         }
-        if spline_type == "NURBS" {
-            spline.setattr("order_u", points.len().min(4))?;
-            spline.setattr("use_endpoint_u", !closed)?;
+        Some(curve_spec::Profile::Depth(d)) => {
+            text.push_str(&format!(". Round profile {} m deep", num(*d)))
+        }
+        None => {}
+    }
+    if !uniform {
+        text.push_str(". Lengths are in local units: the object is scaled unevenly");
+    }
+    if approximate {
+        text.push_str(". Lengths are approximate: this Blender cannot measure a spline");
+    }
+    if users > 1 {
+        text.push_str(&format!(". {users} objects share this curve data"));
+    }
+    text.push('.');
+    reply.text = text;
+    reply.data = Some(json!({
+        "object": o.string("name")?,
+        "replaced": existing.is_some(),
+        "splines": lengths,
+        "total_length": (total * 1e6).round() / 1e6,
+        "length_units": if uniform { "world" } else { "local" },
+        "approximate": approximate,
+    }));
+    Ok(reply)
+}
+
+/// A spline's length in its own units, and whether it is approximate:
+/// Spline.calc_length where this Blender has it (it is missing from some
+/// releases), else measured from the points (a Bezier by sampling its
+/// segments, anything else along its control polygon).
+pub(crate) fn spline_length(sp: &Obj<'_>) -> PyResult<(f64, bool)> {
+    if let Ok(l) = sp
+        .call_method0("calc_length")
+        .and_then(|l| l.extract::<f64>())
+    {
+        return Ok((l, false));
+    }
+    let closed = sp.b("use_cyclic_u")?;
+    let vec3 = |p: &Obj<'_>, attr: &str| -> PyResult<curve_spec::P3> {
+        let v: Vec<f64> = p.g(attr)?.extract()?;
+        let at = |i: usize| v.get(i).copied().unwrap_or(0.0);
+        Ok([at(0), at(1), at(2)])
+    };
+    if sp.string("type")? == "BEZIER" {
+        let (mut co, mut left, mut right) = (Vec::new(), Vec::new(), Vec::new());
+        for p in sp.g("bezier_points")?.each()? {
+            co.push(vec3(&p, "co")?);
+            left.push(vec3(&p, "handle_left")?);
+            right.push(vec3(&p, "handle_right")?);
+        }
+        return Ok((curve_spec::bezier_length(&co, &left, &right, closed), true));
+    }
+    let mut co = Vec::new();
+    for p in sp.g("points")?.each()? {
+        co.push(vec3(&p, "co")?);
+    }
+    Ok((curve_spec::polyline_length(&co, closed), true))
+}
+
+/// Adds one spline to a curve datablock.
+fn build_spline(curve: &Obj<'_>, s: &curve_spec::SplineSpec) -> PyResult<()> {
+    let spline = curve
+        .g("splines")?
+        .call_method1("new", (s.kind.as_str(),))?;
+    let n = s.points.len();
+    let pts = if s.kind == "BEZIER" {
+        spline.g("bezier_points")?
+    } else {
+        spline.g("points")?
+    };
+    pts.call_method1("add", (n - 1,))?;
+    for (i, p) in pts.each()?.iter().enumerate() {
+        let c = s.points[i];
+        if s.kind == "BEZIER" {
+            p.setattr("co", c.to_vec())?;
+            for (side, handles) in [("left", &s.handles_left), ("right", &s.handles_right)] {
+                match handles {
+                    Some(h) => {
+                        p.setattr(format!("handle_{side}_type").as_str(), "FREE")?;
+                        p.setattr(format!("handle_{side}").as_str(), h[i].to_vec())?;
+                    }
+                    None => p.setattr(format!("handle_{side}_type").as_str(), "AUTO")?,
+                }
+            }
+        } else {
+            p.setattr("co", vec![c[0], c[1], c[2], 1.0])?;
+        }
+        if let Some(r) = &s.radius {
+            p.setattr("radius", r[i])?;
+        }
+        if let Some(t) = &s.tilt {
+            p.setattr("tilt", t[i].to_radians())?;
         }
     }
-    spline.setattr("use_cyclic_u", closed)?;
-    let o = bpy
-        .path("data.objects")?
-        .call_method1("new", (name.as_str(), &curve))?;
-    link_new(py, &o, a, None)?;
-    let detail = format!(
-        ", {} {spline_type} point(s){}",
-        points.len(),
-        if closed { ", closed" } else { "" }
-    );
-    finish(py, &o, a, refs, &detail)
+    if s.kind == "NURBS" {
+        spline.setattr("order_u", n.min(4))?;
+        spline.setattr("use_endpoint_u", !s.closed)?;
+    }
+    spline.setattr("use_cyclic_u", s.closed)?;
+    Ok(())
 }
 
 fn create(py: Python<'_>, a: &ObjectArgs) -> OpResult {
@@ -378,7 +541,7 @@ fn create(py: Python<'_>, a: &ObjectArgs) -> OpResult {
     if let Some(t) = a.temperature {
         check_temperature(&kind, t)?;
     }
-    if kind == "curve" && a.options.contains_key("points") {
+    if kind == "curve" && (a.options.contains_key("points") || a.options.contains_key("splines")) {
         return create_curve(py, a);
     }
     let Some((_, op_path, fixed)) = KINDS.iter().find(|(k, _, _)| *k == kind) else {

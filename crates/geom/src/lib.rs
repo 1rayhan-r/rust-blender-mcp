@@ -12,6 +12,7 @@ pub use shading::{
 pub use uv_align::{
     IslandDirection, island_directions, rotate_islands, spread, texel_density, uv_islands,
 };
+pub mod camera;
 
 /// Raw arrays of one mesh in Blender's layout.
 #[derive(Default, Clone)]

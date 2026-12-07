@@ -26,7 +26,7 @@ fn mix(parts: &[(V3, f64)]) -> V3 {
 }
 
 /// World matrix of something at pos whose local -Z points at target.
-fn look_at<'py>(py: Python<'py>, pos: V3, target: V3) -> PyResult<Obj<'py>> {
+pub(crate) fn look_at<'py>(py: Python<'py>, pos: V3, target: V3) -> PyResult<Obj<'py>> {
     let dir = norm([pos[0] - target[0], pos[1] - target[1], pos[2] - target[2]]);
     let hint = if dir[2].abs() > 0.99 {
         [0.0, 1.0, 0.0]
@@ -818,7 +818,7 @@ fn stage(py: Python<'_>, a: &StageArgs) -> OpResult {
 /// keyed by name.
 const VIEWPOINTS: &str = "_bmcp_viewpoints";
 
-fn read_viewpoints(scene: &Obj<'_>) -> Result<Map<String, Value>, OpErr> {
+pub(crate) fn read_viewpoints(scene: &Obj<'_>) -> Result<Map<String, Value>, OpErr> {
     let raw = scene.call_method1("get", (VIEWPOINTS,))?;
     if raw.is_none() {
         return Ok(Map::new());

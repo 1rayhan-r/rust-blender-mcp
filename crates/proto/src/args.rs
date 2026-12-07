@@ -92,7 +92,9 @@ impl Op {
             Op::Exec(_) => true,
             Op::Nodes(a) => matches!(a.action, NodesAction::Apply),
             Op::File(a) => match a.action {
-                FileAction::Info | FileAction::Deps | FileAction::Validate => false,
+                FileAction::Info | FileAction::Deps | FileAction::Validate | FileAction::Diff => {
+                    false
+                }
                 FileAction::Relink | FileAction::Purge => !a.dry_run,
                 _ => true,
             },
@@ -294,19 +296,29 @@ pub enum LookView {
     /// Several orthographic views around the targets, on one sheet.
     #[default]
     Angles,
-    /// Through the scene camera.
+    /// Through the scene camera. overlay=<photo> lays this view (or pose)
+    /// over a photo to judge a camera match (overlay_mode blend or edges).
     Camera,
     /// What the user's 3D viewport shows (interactive sessions only).
     Viewport,
     /// The scene camera at several frames, on one sheet.
     Frames,
-    /// Image datablocks or image files named in targets (textures, bakes,
-    /// HDRIs), on one sheet.
+    /// Image datablocks or files in targets (textures, bakes), on one sheet.
+    /// stats=true adds per image, on opaque pixels: mean luminance, %
+    /// clipped (>= 254) and near black (< 10), a 16-bin histogram, a verdict.
     Image,
-    /// Two images named in targets (datablocks or files), side by side with
-    /// an amplified difference heatmap, plus MAE, RMSE, max_diff and the
-    /// share of changed pixels in the structured result.
+    /// Two images in targets side by side with a difference heatmap; MAE,
+    /// RMSE, max_diff and % changed in the structured result.
     Compare,
+    /// A tile per saved viewpoint in targets (default all).
+    Viewpoints,
+    /// A tile per camera in targets (default all).
+    Cameras,
+    /// A view from pose {eye, target, lens in mm, default 35}.
+    Pose,
+    /// A cut at section {point, normal}, seen along -normal with that side
+    /// removed ([0, 0, 1] a plan, [0, -1, 0] a front).
+    Section,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -360,17 +372,58 @@ pub struct LookArgs {
     #[serde(default)]
     pub size: Option<u32>,
     /// Draw each target's name at its centre and return the 2D positions in
-    /// the structured result (camera, angles and frames views).
+    /// the structured result (framed views).
     #[serde(default)]
     pub labels: bool,
-    /// Zoom into [min_x, min_y, max_x, max_y] of the frame (0..1, x from the
-    /// left, y from the top) at full detail, without moving the camera.
+    /// Zoom into [min_x, min_y, max_x, max_y] of the frame (0..1 from the
+    /// top left) at full detail.
     #[serde(default)]
     pub crop: Option<[f64; 4]>,
     /// Temporary camera [clip_start, clip_end] in metres, to see past walls
-    /// or cut away the foreground. Mostly for view=camera and frames.
+    /// or cut the foreground. For view=camera and frames.
     #[serde(default)]
     pub clip: Option<[f64; 2]>,
+    #[serde(default)]
+    pub pose: Option<LookPose>,
+    #[serde(default)]
+    pub section: Option<LookSection>,
+    #[serde(default)]
+    pub overlay: Option<String>,
+    #[serde(default)]
+    pub overlay_opacity: Option<f64>,
+    #[serde(default)]
+    pub overlay_mode: Option<OverlayMode>,
+    #[serde(default)]
+    pub stats: bool,
+}
+
+// A free viewpoint for look view=pose.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct LookPose {
+    pub eye: [f64; 3],
+    pub target: [f64; 3],
+    #[serde(default)]
+    pub lens: Option<f64>,
+}
+
+// A cutting plane for look view=section.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct LookSection {
+    pub point: [f64; 3],
+    pub normal: [f64; 3],
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum OverlayMode {
+    // The view mixed over the photo.
+    #[default]
+    Blend,
+    // The view's outlines over the photo.
+    Edges,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -756,6 +809,9 @@ pub enum FileAction {
     /// SHA-256; with cold_reopen, also open it in a separate background
     /// Blender and report what it contains. Changes nothing.
     Validate,
+    /// Objects added, removed and modified since a checkpoint .blend (path).
+    /// Changes nothing.
+    Diff,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -763,7 +819,7 @@ pub enum FileAction {
 pub struct FileArgs {
     #[serde(default)]
     pub action: FileAction,
-    /// For open, save_as, save_copy and validate: the .blend file. For export:
+    /// For open, save_as, save_copy, validate and diff: the .blend file. For export:
     /// the destination, whose extension picks the format (glb, gltf, fbx, obj,
     /// stl, ply, usd, usdc, usda, usdz, abc) unless a preset does. For import:
     /// the file (glb, gltf, fbx, obj, stl, ply, usd*, abc, svg, or blend).
@@ -956,8 +1012,10 @@ pub struct ObjectArgs {
     /// torus, grid, monkey, empty, camera, point, sun, spot, area, text,
     /// curve, armature, instance. A curve with options.points ([[x, y, z],
     /// ...]) is built from them; options.spline_type (POLY, BEZIER, NURBS),
-    /// closed, bevel_depth and resolution_u shape it. An instance is an empty
-    /// showing the collection named in options.collection.
+    /// closed, bevel_depth and resolution_u shape it; options.splines
+    /// ([{points, type, closed, handles_left, handles_right, radius, tilt}])
+    /// builds several, options.profile (curve object or round depth) sweeps
+    /// one, options.replace=true rebuilds the curve name.
     #[serde(default)]
     pub kind: Option<String>,
     /// Name for the created, duplicated or renamed object.
@@ -1569,6 +1627,41 @@ pub enum AnimateAction {
     Clear,
     /// Set the frame range, frame rate and current frame of the scene.
     Range,
+    /// Key a camera path and set the frame range to it (120 frames from
+    /// frame_start, 48 per viewpoint move, or to frame_end). camera (default
+    /// PathCamera, created) becomes the scene camera, its earlier path
+    /// replaced. mode orbit (default): around targets (radius, height,
+    /// degrees swept: 360, whole turns loop; start_angle from +X, default
+    /// -90); viewpoints: through saved ones at key_frames; curve: along
+    /// curve, looking at targets. ease: linear for whole turns, else
+    /// ease_in_out.
+    #[serde(rename = "camera_path")]
+    CameraPath,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum CameraPathMode {
+    #[default]
+    Orbit,
+    Viewpoints,
+    Curve,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PathEase {
+    // Constant speed.
+    #[default]
+    Linear,
+    // Starts slowly.
+    EaseIn,
+    // Ends slowly.
+    EaseOut,
+    // Starts and ends slowly.
+    EaseInOut,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1614,6 +1707,32 @@ pub struct AnimateArgs {
     /// For range: the frame to go to.
     #[serde(default)]
     pub frame: Option<i32>,
+    #[serde(default)]
+    pub mode: Option<CameraPathMode>,
+    #[serde(default)]
+    pub camera: Option<String>,
+    #[serde(default)]
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub radius: Option<f64>,
+    #[serde(default)]
+    pub height: Option<f64>,
+    #[serde(default)]
+    pub degrees: Option<f64>,
+    #[serde(default)]
+    pub start_angle: Option<f64>,
+    #[serde(default)]
+    pub frames: Option<u32>,
+    #[serde(default)]
+    pub ease: Option<PathEase>,
+    #[serde(default)]
+    pub viewpoints: Vec<String>,
+    #[serde(default)]
+    pub key_frames: Vec<i32>,
+    #[serde(default)]
+    pub curve: Option<String>,
+    #[serde(default)]
+    pub lens: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2221,5 +2340,60 @@ mod tests {
         };
         assert_eq!(i.action, InspectAction::Docs);
         assert!(step("nope", json!({})).to_op().is_err());
+    }
+
+    #[test]
+    fn review_and_camera_path_arguments_parse() {
+        let l: LookArgs = serde_json::from_value(json!({
+            "view": "viewpoints", "overlay": "/tmp/photo.jpg",
+            "overlay_mode": "edges", "overlay_opacity": 0.7, "stats": true
+        }))
+        .unwrap();
+        assert_eq!(l.view, LookView::Viewpoints);
+        assert_eq!(l.overlay_mode, Some(OverlayMode::Edges));
+        assert!(l.stats && l.pose.is_none() && l.section.is_none());
+        let p: LookArgs =
+            serde_json::from_value(json!({"pose": {"eye": [0, -5, 1.6], "target": [0, 0, 1]},
+                   "section": {"point": [0, 0, 1], "normal": [0, 0, 1]}}))
+            .unwrap();
+        assert_eq!(p.pose.as_ref().unwrap().eye, [0.0, -5.0, 1.6]);
+        assert!(p.pose.unwrap().lens.is_none());
+        assert_eq!(p.section.unwrap().normal, [0.0, 0.0, 1.0]);
+        for view in ["cameras", "pose", "section"] {
+            let a: LookArgs = serde_json::from_value(json!({"view": view})).unwrap();
+            assert!(!Op::Look(a).mutates(), "{view}");
+        }
+
+        let a: AnimateArgs = serde_json::from_value(json!({
+            "action": "camera_path", "mode": "orbit", "frames": 48,
+            "ease": "ease_in_out", "targets": ["Cube"]
+        }))
+        .unwrap();
+        assert_eq!(a.action, AnimateAction::CameraPath);
+        assert_eq!(a.mode, Some(CameraPathMode::Orbit));
+        assert_eq!(a.ease, Some(PathEase::EaseInOut));
+        assert_eq!(a.frames, Some(48));
+        assert!(Op::Animate(a).mutates());
+        let v: AnimateArgs = serde_json::from_value(
+            json!({"action": "camera_path", "mode": "viewpoints", "viewpoints": ["A", "B"],
+                   "key_frames": [1, 30]}),
+        )
+        .unwrap();
+        assert_eq!(v.key_frames, vec![1, 30]);
+        assert!(serde_json::from_value::<AnimateArgs>(json!({"action": "camerapath"})).is_err());
+
+        let d: FileArgs =
+            serde_json::from_value(json!({"action": "diff", "path": "/tmp/c.blend"})).unwrap();
+        assert_eq!(d.action, FileAction::Diff);
+        assert!(!Op::File(d).mutates(), "diff only reads");
+        let step = BatchStep {
+            op: "animate".into(),
+            args: json!({"action": "camera_path", "mode": "curve", "curve": "Path"})
+                .as_object()
+                .cloned()
+                .unwrap(),
+            id: None,
+        };
+        assert!(step.to_op().unwrap().mutates());
     }
 }
