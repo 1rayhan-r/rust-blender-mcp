@@ -293,41 +293,28 @@ pub enum LookView {
     /// Several orthographic views around the targets, on one sheet.
     #[default]
     Angles,
-    /// Through the scene camera.
+    /// Through the scene camera. overlay=<photo> lays this view (or pose)
+    /// over a photo to judge a camera match (overlay_mode blend or edges).
     Camera,
     /// What the user's 3D viewport shows (interactive sessions only).
     Viewport,
     /// The scene camera at several frames, on one sheet.
     Frames,
-    /// Image datablocks or image files named in targets (textures, bakes,
-    /// HDRIs), on one sheet. With stats=true, per image: mean luminance, the
-    /// share of clipped pixels (a channel at 254/255 or more) and of
-    /// near-black pixels (luminance under 10/255), a 16-bin luminance
-    /// histogram (% of pixels) and a verdict, measured on the displayed 8-bit
-    /// values (Rec. 709 luminance, transparent pixels left out).
+    /// Image datablocks or files in targets (textures, bakes), on one sheet.
+    /// stats=true adds per image, on opaque pixels: mean luminance, %
+    /// clipped (>= 254) and near black (< 10), a 16-bin histogram, a verdict.
     Image,
-    /// Two images named in targets (datablocks or files), side by side with
-    /// an amplified difference heatmap, plus MAE, RMSE, max_diff and the
-    /// share of changed pixels in the structured result.
+    /// Two images in targets side by side with a difference heatmap; MAE,
+    /// RMSE, max_diff and % changed in the structured result.
     Compare,
-    /// One labelled sheet with a tile through each saved viewpoint (stage
-    /// viewpoint_action=save), with its own pose, lens, shift, clipping and
-    /// aspect. targets picks viewpoint names (default: all, by name). Uses a
-    /// temporary camera: the scene camera and every viewpoint's camera stay
-    /// as they are.
+    /// A tile per saved viewpoint in targets (default all).
     Viewpoints,
-    /// One labelled sheet with a tile through each camera object. targets
-    /// picks camera names or globs (default: all cameras, by name). The
-    /// scene camera is restored afterwards.
+    /// A tile per camera in targets (default all).
     Cameras,
-    /// A free perspective view from pose.eye towards pose.target, through a
-    /// temporary camera (pose.lens in mm, default 35 on a 36 mm sensor): no
-    /// camera in the scene moves.
+    /// A view from pose {eye, target, lens in mm, default 35}.
     Pose,
-    /// An orthographic cut: looks along -section.normal at the plane through
-    /// section.point, with everything on the normal's side removed. A normal
-    /// of [0, 0, 1] at eye height gives a plan, [0, -1, 0] a section seen
-    /// from the front.
+    /// A cut at section {point, normal}, seen along -normal with that side
+    /// removed ([0, 0, 1] a plan, [0, -1, 0] a front).
     Section,
 }
 
@@ -363,8 +350,7 @@ pub enum Shading {
 pub struct LookArgs {
     #[serde(default)]
     pub view: LookView,
-    /// Objects to frame (default: everything visible); viewpoint or camera
-    /// names for viewpoints and cameras, images for image and compare.
+    /// Objects to frame. Default: everything visible.
     #[serde(default)]
     pub targets: Vec<String>,
     /// Hide everything except the targets while looking.
@@ -383,59 +369,46 @@ pub struct LookArgs {
     #[serde(default)]
     pub size: Option<u32>,
     /// Draw each target's name at its centre and return the 2D positions in
-    /// the structured result (on viewpoints and cameras: every visible object).
+    /// the structured result (framed views).
     #[serde(default)]
     pub labels: bool,
-    /// Zoom into [min_x, min_y, max_x, max_y] of the frame (0..1, x from the
-    /// left, y from the top) at full detail, without moving the camera.
+    /// Zoom into [min_x, min_y, max_x, max_y] of the frame (0..1 from the
+    /// top left) at full detail.
     #[serde(default)]
     pub crop: Option<[f64; 4]>,
     /// Temporary camera [clip_start, clip_end] in metres, to see past walls
-    /// or cut away the foreground. Mostly for view=camera and frames.
+    /// or cut the foreground. For view=camera and frames.
     #[serde(default)]
     pub clip: Option<[f64; 2]>,
-    /// For view=pose (implied when given): eye, target and lens.
     #[serde(default)]
     pub pose: Option<LookPose>,
-    /// For view=section (implied when given): the cutting plane.
     #[serde(default)]
     pub section: Option<LookSection>,
-    /// For view=camera and pose: a photo to lay the view over (scaled to the
-    /// frame; an aspect mismatch is warned about).
     #[serde(default)]
     pub overlay: Option<String>,
-    /// For overlay: 0..1 strength of the view (default 0.5 blend, 0.9 edges).
     #[serde(default)]
     pub overlay_opacity: Option<f64>,
-    /// For overlay: blend (default) or edges.
     #[serde(default)]
     pub overlay_mode: Option<OverlayMode>,
-    /// For view=image: exposure statistics per image, to triage dark or
-    /// overexposed renders.
     #[serde(default)]
     pub stats: bool,
 }
 
-/// A free viewpoint for look view=pose.
+// A free viewpoint for look view=pose.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct LookPose {
-    /// Camera position [x, y, z] in metres.
     pub eye: [f64; 3],
-    /// Point the camera looks at.
     pub target: [f64; 3],
-    /// Focal length in mm (default 35, on a 36 mm sensor).
     #[serde(default)]
     pub lens: Option<f64>,
 }
 
-/// A cutting plane for look view=section.
+// A cutting plane for look view=section.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct LookSection {
-    /// A point on the plane.
     pub point: [f64; 3],
-    /// Plane normal, towards the viewer: everything on that side is cut away.
     pub normal: [f64; 3],
 }
 
@@ -443,10 +416,10 @@ pub struct LookSection {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum OverlayMode {
-    /// The view mixed over the photo at overlay_opacity.
+    // The view mixed over the photo.
     #[default]
     Blend,
-    /// The view's outlines drawn over the photo.
+    // The view's outlines over the photo.
     Edges,
 }
 
@@ -833,10 +806,8 @@ pub enum FileAction {
     /// SHA-256; with cold_reopen, also open it in a separate background
     /// Blender and report what it contains. Changes nothing.
     Validate,
-    /// Compare the scene with a checkpoint .blend (path), opened in a
-    /// separate background Blender: objects added, removed and modified
-    /// (transform, parent, mesh or curve geometry hash, data, materials,
-    /// visibility, modifiers, collections). Changes nothing.
+    /// Objects added, removed and modified since a checkpoint .blend (path).
+    /// Changes nothing.
     Diff,
 }
 
@@ -1039,13 +1010,9 @@ pub struct ObjectArgs {
     /// curve, armature, instance. A curve with options.points ([[x, y, z],
     /// ...]) is built from them; options.spline_type (POLY, BEZIER, NURBS),
     /// closed, bevel_depth and resolution_u shape it; options.splines
-    /// ([{points, type, closed, handles_left, handles_right, radius, tilt}],
-    /// local space, tilt in degrees) builds several splines instead,
-    /// options.profile (a curve object or a round depth in metres) sweeps a
-    /// profile along them and options.replace=true rebuilds the existing
-    /// curve called name in place. The reply gives each spline's length. An
-    /// instance is an empty showing the collection named in
-    /// options.collection.
+    /// ([{points, type, closed, handles_left, handles_right, radius, tilt}])
+    /// builds several, options.profile (curve object or round depth) sweeps
+    /// one, options.replace=true rebuilds the curve name.
     #[serde(default)]
     pub kind: Option<String>,
     /// Name for the created, duplicated or renamed object.
@@ -1609,14 +1576,14 @@ pub enum AnimateAction {
     Clear,
     /// Set the frame range, frame rate and current frame of the scene.
     Range,
-    /// Animate a camera along a path (mode: orbit, viewpoints or curve),
-    /// replacing its earlier path, and set the scene's frame range to it.
-    /// The camera (default "PathCamera", created if missing, so the scene's
-    /// own cameras keep their pose) becomes the scene camera. The path runs
-    /// frames long from frame_start (default 120 frames; viewpoints: 48 per
-    /// move), unless frame_end is given. ease defaults to linear for a full
-    /// orbit, so it loops seamlessly, and to ease_in_out otherwise (per move
-    /// for viewpoints).
+    /// Key a camera path and set the frame range to it (120 frames from
+    /// frame_start, 48 per viewpoint move, or to frame_end). camera (default
+    /// PathCamera, created) becomes the scene camera, its earlier path
+    /// replaced. mode orbit (default): around targets (radius, height,
+    /// degrees swept: 360, whole turns loop; start_angle from +X, default
+    /// -90); viewpoints: through saved ones at key_frames; curve: along
+    /// curve, looking at targets. ease: linear for whole turns, else
+    /// ease_in_out.
     #[serde(rename = "camera_path")]
     CameraPath,
 }
@@ -1625,13 +1592,9 @@ pub enum AnimateAction {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum CameraPathMode {
-    /// Circle around the targets' centre (a turntable), always looking at it.
     #[default]
     Orbit,
-    /// Fly through saved viewpoints, keying pose, lens and shift at each.
     Viewpoints,
-    /// Travel along a curve object (Follow Path) looking at the targets'
-    /// centre (Track To).
     Curve,
 }
 
@@ -1639,14 +1602,14 @@ pub enum CameraPathMode {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PathEase {
-    /// Constant speed.
+    // Constant speed.
     #[default]
     Linear,
-    /// Starts slowly.
+    // Starts slowly.
     EaseIn,
-    /// Ends slowly.
+    // Ends slowly.
     EaseOut,
-    /// Starts and ends slowly.
+    // Starts and ends slowly.
     EaseInOut,
 }
 
@@ -1693,49 +1656,30 @@ pub struct AnimateArgs {
     /// For range: the frame to go to.
     #[serde(default)]
     pub frame: Option<i32>,
-    /// For camera_path: orbit (default), viewpoints or curve.
     #[serde(default)]
     pub mode: Option<CameraPathMode>,
-    /// For camera_path: the camera object to animate (default "PathCamera").
     #[serde(default)]
     pub camera: Option<String>,
-    /// For camera_path orbit and curve: objects whose centre the camera looks
-    /// at (default: everything visible).
     #[serde(default)]
     pub targets: Vec<String>,
-    /// For camera_path orbit: distance from the centre in metres (default:
-    /// frames the targets).
     #[serde(default)]
     pub radius: Option<f64>,
-    /// For camera_path orbit: camera Z in metres (default 20 degrees up).
     #[serde(default)]
     pub height: Option<f64>,
-    /// For camera_path orbit: how far to turn, in degrees (default 360;
-    /// negative turns clockwise seen from above).
     #[serde(default)]
     pub degrees: Option<f64>,
-    /// For camera_path orbit: start angle around Z from +X in degrees
-    /// (default -90, the front).
     #[serde(default)]
     pub start_angle: Option<f64>,
-    /// For camera_path: length in frames.
     #[serde(default)]
     pub frames: Option<u32>,
-    /// For camera_path: speed profile.
     #[serde(default)]
     pub ease: Option<PathEase>,
-    /// For camera_path viewpoints: viewpoint names in visiting order
-    /// (default: all, by name).
     #[serde(default)]
     pub viewpoints: Vec<String>,
-    /// For camera_path viewpoints: the frame of each viewpoint, increasing
-    /// (default: evenly spread over the range).
     #[serde(default)]
     pub key_frames: Vec<i32>,
-    /// For camera_path curve: the curve object to travel along.
     #[serde(default)]
     pub curve: Option<String>,
-    /// For camera_path orbit and curve: focal length in mm (default: keep).
     #[serde(default)]
     pub lens: Option<f64>,
 }

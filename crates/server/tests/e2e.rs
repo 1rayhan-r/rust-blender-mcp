@@ -3867,6 +3867,31 @@ tuple(round(v, 5) for v in C.scene.camera.matrix_world.translation), C.scene.cam
     assert!(stats.text.contains("very dark"), "{}", stats.text);
     let bad = mcp.call("look", json!({"view": "camera", "stats": true}));
     assert!(bad.error && bad.text.contains("view=image"), "{}", bad.text);
+    // Transparent pixels are left out: a texture whose right half is clear is
+    // measured on its opaque white left half only.
+    let clear = tmp.join("half_clear.png");
+    image::RgbaImage::from_fn(64, 48, |x, _| {
+        if x < 32 {
+            image::Rgba([255, 255, 255, 255])
+        } else {
+            image::Rgba([0, 0, 0, 0])
+        }
+    })
+    .save(&clear)
+    .unwrap();
+    let half = mcp.ok(
+        "look",
+        json!({"view": "image", "targets": [clear], "stats": true}),
+    );
+    let h = &half.data["stats"][0];
+    assert_eq!(h["pixels"], 32 * 48, "{}", half.text);
+    assert_eq!(h["near_black_pct"], 0.0, "{}", half.text);
+    assert!(
+        h["mean_luminance"].as_f64().unwrap() > 0.99,
+        "{}",
+        half.text
+    );
+    assert_eq!(h["verdict"], "overexposed", "{}", half.text);
 
     // A 48-frame orbit around the cube on its own camera.
     let orbit = mcp.ok(
@@ -3920,6 +3945,37 @@ tuple(round(v, 5) for v in C.scene.camera.matrix_world.translation), C.scene.cam
         "{}",
         keys.text
     );
+    // Only whole turns loop: 540 degrees ends on its end angle (450 = +Y
+    // from the centre) and eases by default; 720 loops and stays linear.
+    let turns = mcp.ok(
+        "animate",
+        json!({"action": "camera_path", "targets": ["Cube"], "frames": 24, "degrees": 540, "radius": 5, "height": 2}),
+    );
+    assert_eq!(turns.data["loops"], false, "{}", turns.text);
+    assert_eq!(turns.data["ease"], "ease_in_out");
+    assert!(!turns.text.contains("so it loops"), "{}", turns.text);
+    let (cx, cy) = (
+        turns.data["center"][0].as_f64().unwrap(),
+        turns.data["center"][1].as_f64().unwrap(),
+    );
+    let at_end = mcp.ok(
+        "exec",
+        json!({"read_only": true, "code": format!("C.scene.frame_set(C.scene.frame_end)\n\
+c = D.objects['PathCamera'].location\n\
+abs(c.x - {cx}) < 1e-3 and abs(c.y - ({cy} + 5)) < 1e-3 and abs(c.z - 2) < 1e-3")}),
+    );
+    assert!(at_end.text.contains("True"), "{}", at_end.text);
+    let linear = mcp.ok(
+        "animate",
+        json!({"action": "camera_path", "targets": ["Cube"], "frames": 24, "degrees": 540, "ease": "linear"}),
+    );
+    assert_eq!(linear.data["loops"], false, "{}", linear.text);
+    let twice = mcp.ok(
+        "animate",
+        json!({"action": "camera_path", "targets": ["Cube"], "frames": 24, "degrees": 720}),
+    );
+    assert_eq!(twice.data["loops"], true, "{}", twice.text);
+    assert_eq!(twice.data["ease"], "linear");
     let wrong = mcp.call(
         "animate",
         json!({"action": "camera_path", "mode": "orbit", "curve": "X"}),
@@ -4104,7 +4160,7 @@ tuple(round(v, 5) for v in C.scene.camera.matrix_world.translation), C.scene.cam
         ("look", json!({"view": "camera", "overlay": ""})),
         (
             "look",
-            json!({"view": "image", "images": [not_blend], "stats": true}),
+            json!({"view": "image", "targets": [not_blend], "stats": true}),
         ),
         ("animate", json!({"action": "camera_path", "frames": 0})),
         (
@@ -4143,6 +4199,79 @@ tuple(round(v, 5) for v in C.scene.camera.matrix_world.translation), C.scene.cam
         (
             "object",
             json!({"action": "create", "kind": "curve", "name": "Cube", "options": {"replace": true, "splines": [{"points": [[0, 0, 0], [1, 0, 0]]}]}}),
+        ),
+        // Frames Blender cannot play, or would clamp without a word.
+        (
+            "animate",
+            json!({"action": "camera_path", "frame_start": -5, "frames": 24}),
+        ),
+        (
+            "animate",
+            json!({"action": "camera_path", "frame_start": 2000000000, "frames": 24}),
+        ),
+        (
+            "animate",
+            json!({"action": "camera_path", "frame_start": 1048570, "frames": 24}),
+        ),
+        (
+            "animate",
+            json!({"action": "camera_path", "frame_end": 2000000000}),
+        ),
+        ("animate", json!({"action": "camera_path", "frames": 20001})),
+        (
+            "animate",
+            json!({"action": "camera_path", "mode": "viewpoints", "key_frames": [1, 30, 2000000]}),
+        ),
+        (
+            "animate",
+            json!({"action": "camera_path", "mode": "viewpoints", "key_frames": [-3, 4, 9]}),
+        ),
+        // Fields that clash or belong to other actions are not ignored.
+        (
+            "animate",
+            json!({"action": "camera_path", "mode": "viewpoints", "key_frames": [1, 30, 60], "frames": 60}),
+        ),
+        (
+            "animate",
+            json!({"action": "camera_path", "frames": 24, "frame_end": 30}),
+        ),
+        (
+            "animate",
+            json!({"action": "camera_path", "target": "object:Cube"}),
+        ),
+        ("animate", json!({"action": "camera_path", "fps": 24})),
+        // Curve numbers beyond what Blender stores.
+        (
+            "object",
+            json!({"action": "create", "kind": "curve", "name": "QA_Hostile",
+                   "options": {"points": [[0, 0, 1e300], [1, 0, 0]]}}),
+        ),
+        (
+            "object",
+            json!({"action": "create", "kind": "curve", "name": "QA_Hostile",
+                   "options": {"splines": [{"type": "BEZIER", "points": [[0, 0, 0], [1, 0, 0]],
+                                            "handles_left": [[0, 0, 0], [1e300, 0, 0]]}]}}),
+        ),
+        (
+            "object",
+            json!({"action": "create", "kind": "curve", "name": "QA_Hostile",
+                   "options": {"splines": [{"type": "BEZIER", "points": [[0, 0, 0], [1, 0, 0]],
+                                            "handles_right": [[0, 0, 0], [0, -1e12, 0]]}]}}),
+        ),
+        (
+            "object",
+            json!({"action": "create", "kind": "curve", "name": "QA_Hostile",
+                   "options": {"splines": [{"points": [[0, 0, 0], [1, 0, 0]], "radius": 1e300}]}}),
+        ),
+        (
+            "object",
+            json!({"action": "create", "kind": "curve", "name": "QA_Hostile",
+                   "options": {"splines": [{"points": [[0, 0, 0], [1, 0, 0]], "tilt": [0, 1e300]}]}}),
+        ),
+        (
+            "object",
+            json!({"action": "create", "kind": "curve", "name": "QA_Hostile",
+                   "options": {"points": [[0, 0, 0], [1, 0, 0]], "profile": 1e300}}),
         ),
         ("file", json!({"action": "diff"})),
         ("file", json!({"action": "diff", "path": not_blend})),

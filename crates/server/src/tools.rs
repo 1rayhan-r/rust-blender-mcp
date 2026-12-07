@@ -336,7 +336,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "See the scene. Returns one image: several orthographic angles on a labelled sheet (default), the scene camera, the user's viewport, the camera across frames, a review sheet through every saved viewpoint or camera (view=viewpoints, cameras), a free view from any eye point (pose), an orthographic cut through a plane (section), image datablocks and files (textures, bakes; stats=true triages exposure), or a comparison of two images with difference metrics. overlay lays the view over a photo to judge a camera match. Diagnostic shadings (clay, face_orientation, material_id, uv_checker, wireframe) expose form, flipped normals, material assignments and UVs; labels names objects in the picture, crop zooms into a detail, clip cuts away near or far geometry. Nothing in the scene changes. Use it after changes to verify shape, placement and materials.",
+        description = "See the scene. Returns one image: several orthographic angles on a labelled sheet (default), the scene camera, the user's viewport, the camera across frames, saved viewpoints or cameras on one sheet, a free view (pose), a section, image datablocks and files, or a comparison of two images with difference metrics. Diagnostic shadings (clay, face_orientation, material_id, uv_checker, wireframe) expose form, flipped normals, material assignments and UVs; labels names objects in the picture, crop zooms into a detail, clip cuts away near or far geometry. Nothing in the scene changes.",
         annotations(read_only_hint = true)
     )]
     async fn look(
@@ -623,7 +623,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Objects without a script: create primitives, lights, cameras, empties, text, curves from points or splines (optionally with a swept profile) and collection instances; transform (yaw_only keeps objects upright); duplicate; delete; parent; join; apply transforms; move the origin; move to a collection; select; show or hide; rename; convert to mesh; drop onto the surface below; drape onto chosen surface objects (rigidly by origin or lowest point, optionally tilted to the surface normal, or vertex by vertex); scatter seeded copies (linked by default) over surface meshes, avoiding exclude footprints, with structured placement data; set or remove custom properties. shared_policy decides what apply, origin, convert and join do to data shared with other objects. Takes names or globs. One undo step."
+        description = "Objects without a script: create primitives, lights, cameras, empties, text, curves from points or splines and collection instances; transform (yaw_only keeps objects upright); duplicate; delete; parent; join; apply transforms; move the origin; move to a collection; select; show or hide; rename; convert to mesh; drop onto the surface below; drape onto chosen surface objects (rigidly by origin or lowest point, optionally tilted to the surface normal, or vertex by vertex); scatter seeded copies (linked by default) over surface meshes, avoiding exclude footprints, with structured placement data; set or remove custom properties. shared_policy decides what apply, origin, convert and join do to data shared with other objects. Takes names or globs. One undo step."
     )]
     async fn object(
         &self,
@@ -688,7 +688,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Keyframe animation: insert keyframes on any property (with values and interpolation), read the channels and keys of a datablock, clear them, and set the scene's frame range, frame rate and current frame. camera_path animates a camera in one call: an orbit around the targets, a fly-through of saved viewpoints, or a ride along a curve. Check the motion with look view=frames."
+        description = "Keyframe animation: insert keyframes on any property (with values and interpolation), read the channels and keys of a datablock, clear them, and set the scene's frame range, frame rate and current frame. camera_path keys an orbit, a fly-through or a ride along a curve. Check the motion with look view=frames."
     )]
     async fn animate(
         &self,

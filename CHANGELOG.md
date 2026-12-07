@@ -1,16 +1,5 @@
 # Changelog
 
-## Unreleased
-
-### New
-
-- `look view=viewpoints` and `view=cameras` lay one labelled picture per saved viewpoint or camera on a single review sheet, without moving any camera or changing the scene revision. Every camera view (`camera`, `frames`, the sheets, `pose`, `section`) returns the camera's `matrix_world`, lens, shift, sensor and clipping.
-- `look pose={eye, target, lens}` is a free perspective view through a temporary camera; `look section={point, normal}` is an orthographic cut with the near clip on the plane, for plans and sections.
-- `look overlay=<image>` lays the camera or pose view over a photo, mixed (`overlay_mode=blend`) or as outlines (`edges`), and warns when the aspect ratios differ. `look view=image stats=true` returns mean luminance, % clipped, % near-black, a 16-bin histogram and a short verdict per image.
-- `animate action=camera_path` keys a camera path in one call and sets the frame range: `mode=orbit` (a turntable with automatic radius and height; a full linear orbit loops), `mode=viewpoints` (flies through saved viewpoints, keying pose, lens and shift) and `mode=curve` (Follow Path and Track To). It works on a dedicated `PathCamera` unless `camera` names another, and replaces the camera's earlier path.
-- `object create kind=curve` takes `options.splines` (several POLY, BEZIER or NURBS splines with handles, radius and tilt), `options.profile` (a bevel object or a round depth) and `options.replace` (rebuild an existing curve in place). The reply lists each spline's length.
-- `file action=diff path=<checkpoint>` reads the checkpoint in a separate background Blender and reports the objects added, removed and modified since then (transform, parent, data, geometry hash, materials, visibility, modifiers, collections). It changes nothing.
-
 ## 0.3.0
 
 ### Breaking
@@ -24,6 +13,11 @@
 
 - `batch`: up to 200 calls of the scene tools in one round trip. Every step is parsed and checked (read-only mode, exec policy, script syntax) before any runs. Atomic by default: one undo step, rolled back as a whole if a step fails, with `dry_run` and `expected_revision` (a scene revision counter that `scene` and `file` report).
 - `look`: diagnostic shadings (`clay`, `face_orientation`, `material_id`, `uv_checker`), `labels`, `crop`, `clip`, and `view=compare` for the difference between two images.
+- `look` review views: `view=viewpoints` and `view=cameras` put one labelled tile per saved viewpoint or camera on a sheet (nothing moves); `pose={eye, target, lens}` is a free perspective view and `section={point, normal}` an orthographic cut, for plans and sections. Camera views return the camera's `matrix_world`, lens, shift, sensor and clipping.
+- `look overlay=<photo>` lays the camera or pose view over a photo (`overlay_mode=blend|edges`) and warns on an aspect mismatch; photos over 256 MiB or 100 megapixels are refused. `look view=image stats=true` gives, over the opaque pixels, mean luminance, % clipped, % near black, a 16-bin histogram and a verdict (a subject on black is not called dark).
+- `animate action=camera_path` keys an orbit (a turntable; whole turns of a linear orbit loop, other sweeps end on the requested angle), a fly-through of saved viewpoints or a ride along a curve, and sets the frame range. Frames are checked against Blender's 0..1048574 before anything changes. It works on `PathCamera` unless `camera` names another and replaces that camera's earlier path.
+- `object create kind=curve` takes `options.splines` (several POLY, BEZIER or NURBS splines with handles, radius, tilt), `options.profile` and `options.replace`; values beyond 1e6 m are refused. The reply lists each spline's length.
+- `file action=diff path=<checkpoint>` reports the objects added, removed and modified since a checkpoint, read in a separate background Blender. It writes nothing, and objects in edit mode are compared as last stored.
 - `render action=start|status|cancel|image`: background renders from a checkpoint, with a cropped preview of the result.
 - `render action=settings` reads what a render would use (engine and every engine installed, device, frame range, resolution, region, output, sampling, denoising, light paths, colour management, passes) and warns about conflicts such as GPU without a compute device. `action=configure` sets typed fields (engine, device, resolution, percentage, camera, samples, denoise, adaptive_threshold, time_limit, max_bounces, film_transparent, region, view_transform, exposure, frames, output) and any scene path in `settings`, validated with the valid choices on error, as one undo step. It returns each property with its old and new value, what the engine cannot take, warnings (a Cycles option while EEVEE is active, a value Blender clamped) and the effective result. Both can be steps of a `batch`.
 - `measure`: batched ray casts with hit material, `islands`, `nearest`, `camera_pick`, `surface_sample`, `section` and a `placement` audit. `measure action=check` has a `scene` profile: missing assets and libraries, colour spaces, visibility mismatches, orphans.
