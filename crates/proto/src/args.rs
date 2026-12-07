@@ -375,15 +375,27 @@ pub struct LookArgs {
 #[serde(rename_all = "lowercase")]
 pub enum RenderAction {
     /// Blocking render inside the active Blender instance (default).
+    /// engine, samples, resolution, device, denoise, time_limit, region,
+    /// passes, index_passes and light_groups apply to this render only and
+    /// are put back after it. cameras and viewpoints render one cell each into
+    /// the output directory as `<camera>.<ext>` (`<camera>_####` for frames);
+    /// a failed cell does not stop the others. pass_format=png writes depth
+    /// and mist normalized to 16 bit (near/far reported), normals remapped to
+    /// 0..1, index and cryptomatte passes as flat ID colours with a legend.
     #[default]
     Run,
-    /// Snapshot the scene and start a non-blocking background render worker, returning a job_id immediately.
+    /// Snapshot the scene and start a non-blocking background render worker
+    /// with the same arguments as run, returning a job_id immediately. Refused
+    /// when the output's disk has less free space than BMCP_MIN_FREE_GB (2).
     Start,
-    /// Check progress and result of a background render job (or list all jobs when job_id is omitted).
+    /// Check progress and result of a background render job (or list all jobs
+    /// when job_id is omitted): every cell's state, output, bytes, SHA-256 and
+    /// time, overall progress and the running cell's sample fraction.
     Status,
     /// Stop a running background render job.
     Cancel,
-    /// Fetch a preview image (optionally cropped) from a completed background render job.
+    /// Fetch a preview image (optionally cropped) from a completed background
+    /// render job: camera picks a cell, pass one of its pass PNGs.
     Image,
     /// Read the effective render configuration: engine, device, sampling, denoising, light paths, resolution, region, colour management, output and passes.
     Settings,
@@ -411,7 +423,8 @@ pub struct RenderArgs {
     /// Output size in pixels, [width, height]. Default: the scene's.
     #[serde(default)]
     pub resolution: Option<[u32; 2]>,
-    /// Camera object to render from. Default: the scene camera.
+    /// Camera object to render from. Default: the scene camera. image: the
+    /// cell to show.
     #[serde(default)]
     pub camera: Option<String>,
     /// Frame to render. Default: the current frame.
@@ -422,7 +435,8 @@ pub struct RenderArgs {
     #[serde(default)]
     pub frames: Option<[i32; 3]>,
     /// Where to save. A file for a still, a directory or prefix for an
-    /// animation. Default: a temporary file.
+    /// animation, a directory for cameras or viewpoints. Default: a temporary
+    /// file or directory.
     #[serde(default)]
     pub output: Option<String>,
     /// Longer side of the image returned to you (default 1024, 0 = none).
@@ -432,19 +446,19 @@ pub struct RenderArgs {
     /// output, sampling, denoise, light_paths, color, passes). Default: all.
     #[serde(default)]
     pub fields: Option<Vec<String>>,
-    /// configure: CPU or GPU (Cycles).
+    /// CPU or GPU (Cycles).
     #[serde(default)]
     pub device: Option<String>,
     /// configure: resolution scale in percent (1..1000).
     #[serde(default)]
     pub percentage: Option<u32>,
-    /// configure: denoise the render (Cycles).
+    /// Denoise the render (Cycles).
     #[serde(default)]
     pub denoise: Option<bool>,
     /// configure: Cycles adaptive sampling noise threshold; 0 turns it off.
     #[serde(default)]
     pub adaptive_threshold: Option<f32>,
-    /// configure: Cycles render time limit in seconds per frame; 0 = none.
+    /// Cycles render time limit in seconds per frame; 0 = none.
     #[serde(default)]
     pub time_limit: Option<f32>,
     /// configure: Cycles total light bounces.
@@ -453,8 +467,8 @@ pub struct RenderArgs {
     /// configure: transparent background (film).
     #[serde(default)]
     pub film_transparent: Option<bool>,
-    /// configure: render only this normalized rectangle [x0, y0, x1, y1]
-    /// from the top-left; [0, 0, 1, 1] clears it.
+    /// Render only this normalized rectangle [x0, y0, x1, y1]
+    /// from the top-left; with configure [0, 0, 1, 1] clears it.
     #[serde(default)]
     pub region: Option<[f32; 4]>,
     /// configure: colour management view transform, e.g. AgX, Filmic, Standard.
@@ -467,6 +481,49 @@ pub struct RenderArgs {
     /// {"render.use_motion_blur": false}.
     #[serde(default)]
     pub settings: Option<Map<String, Value>>,
+    /// Extra passes: z, mist, normal, position, vector, ao, diffuse_color,
+    /// glossy_color, emission, shadow, object_index, material_index,
+    /// cryptomatte_object|material|asset, denoising_albedo|normal, uv, light_groups.
+    #[serde(default)]
+    pub passes: Vec<String>,
+    /// exr_multilayer (default, one EXR with every pass) or png (one
+    /// viewable `<stem>_<pass>.png` per pass).
+    #[serde(default)]
+    pub pass_format: Option<String>,
+    /// "auto": number rendered objects and materials for the index passes
+    /// and return the legend.
+    #[serde(default)]
+    pub index_passes: Option<String>,
+    /// Cycles light groups, one pass each: per_light or per_collection
+    /// (plus "world").
+    #[serde(default)]
+    pub light_groups: Option<String>,
+    /// Cameras to render as cells (names or globs such as "Cam*").
+    #[serde(default)]
+    pub cameras: Vec<String>,
+    /// Saved viewpoints to render as cells (names or globs).
+    #[serde(default)]
+    pub viewpoints: Vec<String>,
+    /// Keep a cell's or frame's existing output when it passes a size,
+    /// header and pixel-size check.
+    #[serde(default)]
+    pub skip_existing: bool,
+    /// png, jpeg, exr, exr_multilayer, tiff, or mp4 (frames only). Default:
+    /// the scene's.
+    #[serde(default)]
+    pub file_format: Option<String>,
+    /// Bits per channel: 8 or 16 (png, tiff), 8 (jpeg, mp4), 16 or 32 (exr).
+    #[serde(default)]
+    pub color_depth: Option<u8>,
+    /// With region: write only the region's pixels.
+    #[serde(default)]
+    pub crop_to_region: Option<bool>,
+    /// Extra tonemapped copies of the same render, in stops, e.g. [-1, 1].
+    #[serde(default)]
+    pub exposures: Vec<f64>,
+    /// image: show this pass PNG of the job instead of the beauty.
+    #[serde(default)]
+    pub pass: Option<String>,
 }
 
 /// What the bridge handler takes; the tool argument is the action in the merged struct.
@@ -2133,5 +2190,43 @@ mod tests {
         };
         assert_eq!(i.action, InspectAction::Docs);
         assert!(step("nope", json!({})).to_op().is_err());
+    }
+
+    #[test]
+    fn old_render_arguments_still_parse_next_to_the_new_ones() {
+        let old: RenderArgs = serde_json::from_value(serde_json::json!({
+            "engine": "CYCLES", "samples": 1, "resolution": [96, 64],
+            "camera": "Cam", "frame": 3, "output": "/tmp/x.png", "preview_size": 0
+        }))
+        .unwrap();
+        assert_eq!(old.action, RenderAction::Run);
+        assert!(old.passes.is_empty() && old.cameras.is_empty() && old.viewpoints.is_empty());
+        assert!(old.exposures.is_empty() && !old.skip_existing);
+        assert!(old.pass_format.is_none() && old.file_format.is_none() && old.region.is_none());
+        let job: RenderArgs = serde_json::from_value(serde_json::json!({
+            "action": "image", "job_id": "render-1-1", "crop": [0.0, 0.0, 0.5, 0.5]
+        }))
+        .unwrap();
+        assert_eq!(job.action, RenderAction::Image);
+        let new: RenderArgs = serde_json::from_value(serde_json::json!({
+            "action": "start", "passes": ["z", "normal"], "pass_format": "png",
+            "cameras": ["Cam*"], "viewpoints": ["front"], "skip_existing": true,
+            "file_format": "exr", "color_depth": 32, "region": [0.1, 0.2, 0.6, 0.9],
+            "crop_to_region": true, "denoise": false, "time_limit": 30.0, "device": "GPU",
+            "exposures": [-1.0, 1.0], "index_passes": "auto", "light_groups": "per_light",
+            "pass": "z"
+        }))
+        .unwrap();
+        assert_eq!(new.color_depth, Some(32));
+        assert_eq!(new.region, Some([0.1, 0.2, 0.6, 0.9]));
+        let render = |action| {
+            Op::Render(RenderArgs {
+                action,
+                ..Default::default()
+            })
+        };
+        assert!(!render(RenderAction::Image).mutates());
+        assert!(render(RenderAction::Run).mutates());
+        assert!(render(RenderAction::Start).mutates());
     }
 }

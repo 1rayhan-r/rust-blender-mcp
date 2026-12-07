@@ -347,7 +347,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Final render with the scene's engine (or an override): blocking still or animation (action=run, default), or a background worker from a checkpoint (start, then status and image with an optional crop, or cancel). settings reads the effective configuration (fields picks groups) and warns about conflicts such as GPU without a compute device; configure applies the typed fields and raw scene paths in `settings` as one undo step, returning the changes, what the engine cannot take, warnings and the effective result. For quick checks use look."
+        description = "Final render with the scene's engine (or an override): blocking still or animation (action=run, default), or a background worker from a checkpoint (start, then status and image with an optional crop, cell and pass, or cancel). cameras or saved viewpoints render as cells into one directory, skip_existing resumes. passes (z, normal, cryptomatte, index with a legend, ...) go into a multilayer EXR or one PNG each, with Cycles light groups and exposure variants; every temporary setting is put back. settings reads the effective configuration (fields picks groups) and warns about conflicts such as GPU without a compute device; configure applies the typed fields and raw scene paths in `settings` as one undo step, returning the changes, what the engine cannot take, warnings and the effective result. For quick checks use look."
     )]
     async fn render(
         &self,
@@ -365,6 +365,46 @@ impl BlenderServer {
                     return Ok(error_result(
                         "render start needs the server and Blender to share a disk, which a --connect session does not guarantee; use action=run, which renders inside the remote Blender.",
                     ));
+                }
+                let mut args = args;
+                let id = RenderJobs::next_id();
+                if args.output.is_none() {
+                    let base = std::env::temp_dir()
+                        .join(format!("bmcp_{id}"))
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let multi = !args.cameras.is_empty() || !args.viewpoints.is_empty();
+                    // A temporary output is a PNG, as with action=run, unless
+                    // passes go into a multilayer EXR (Blender adds .exr).
+                    let exr_passes = (!args.passes.is_empty() || args.light_groups.is_some())
+                        && !args
+                            .pass_format
+                            .as_deref()
+                            .is_some_and(|f| f.trim().eq_ignore_ascii_case("png"));
+                    args.output = Some(if multi || exr_passes {
+                        base
+                    } else {
+                        format!("{base}.png")
+                    });
+                    if args.file_format.is_none() && !exr_passes {
+                        args.file_format = Some("png".into());
+                    }
+                }
+                // The editing Blender checks every argument and lists the cells.
+                let plan = match self.call(Op::Render(args.clone())).await {
+                    Ok(reply) => reply.data.unwrap_or_default(),
+                    Err(e) => return Ok(e),
+                };
+                // Blend-relative outputs come back absolute, for the worker.
+                if let Some(o) = plan["output"].as_str() {
+                    args.output = Some(o.to_string());
+                }
+                if let Err(e) = crate::jobs::admit(
+                    plan["disk"]["free_bytes"].as_u64(),
+                    crate::jobs::min_free_gb(),
+                    plan["disk"]["path"].as_str().unwrap_or(""),
+                ) {
+                    return Ok(error_result(e));
                 }
                 let ckpt = std::env::temp_dir().join(format!(
                     "bmcp_ckpt_{}_{}.blend",
@@ -385,17 +425,32 @@ impl BlenderServer {
                 {
                     return Ok(e);
                 }
-                match self
-                    .jobs
-                    .start(self.sessions.cfg.blender.as_deref(), ckpt, &args)
-                {
+                match self.jobs.start(
+                    id,
+                    self.sessions.cfg.blender.as_deref(),
+                    self.sessions.cfg.factory_startup,
+                    ckpt,
+                    &args,
+                    &plan,
+                ) {
                     Ok(data) => {
-                        let mut res = text_result(format!(
-                            "Started background render job {} -> {}. Poll with render(action='status', job_id='{}').",
+                        let cells = data["cells"].as_array().map_or(0, |c| c.len());
+                        let mut text = format!(
+                            "Started background render job {} with {cells} cell(s) -> {}. Poll with render(action='status', job_id='{}').",
                             data["job_id"].as_str().unwrap_or(""),
                             data["output"].as_str().unwrap_or(""),
                             data["job_id"].as_str().unwrap_or("")
-                        ));
+                        );
+                        if cells > 1 {
+                            for c in data["cells"].as_array().into_iter().flatten() {
+                                text.push_str(&format!(
+                                    "\n  {} -> {}",
+                                    c["camera"].as_str().unwrap_or("?"),
+                                    c["output"].as_str().unwrap_or("?")
+                                ));
+                            }
+                        }
+                        let mut res = text_result(text);
                         res.structured_content = Some(data);
                         Ok(res)
                     }
@@ -427,7 +482,11 @@ impl BlenderServer {
                 let Some(id) = args.job_id.as_deref() else {
                     return Ok(error_result("image needs job_id"));
                 };
-                let (path, mut data) = match self.jobs.output_for_image(id) {
+                let (path, mut data, sha) = match self.jobs.output_for_image(
+                    id,
+                    args.camera.as_deref(),
+                    args.pass.as_deref(),
+                ) {
                     Ok(v) => v,
                     Err(e) => return Ok(error_result(format!("{e:#}"))),
                 };
@@ -448,21 +507,44 @@ impl BlenderServer {
                 .map_err(|e| McpError::internal_error(e.to_string(), None))?;
                 match encoded {
                     Ok((jpeg, full, prev)) => {
+                        let rect = crop.map_or([0, 0, full[0], full[1]], |c| {
+                            crate::images::crop_rect(full, c)
+                        });
                         if let Some(obj) = data.as_object_mut() {
                             obj.insert("full_size".into(), json!(full));
+                            obj.insert("full_resolution".into(), json!(full));
+                            obj.insert("crop_rect".into(), json!(rect));
                             obj.insert("preview_size".into(), json!(prev));
+                            obj.insert("path".into(), json!(path.to_string_lossy()));
+                            obj.insert("sha256".into(), json!(sha));
                             if let Some(c) = crop {
                                 obj.insert("crop".into(), json!(c));
                             }
                         }
+                        let what = match (data["cell"].as_str(), args.pass.as_deref()) {
+                            (Some(cell), Some(pass)) => format!(" {cell} pass {pass}"),
+                            (Some(cell), None)
+                                if data["cells"].as_array().is_some_and(|c| c.len() > 1) =>
+                            {
+                                format!(" {cell}")
+                            }
+                            _ => String::new(),
+                        };
                         let mut res = CallToolResult::success(vec![
                             ContentBlock::text(format!(
-                                "Render job {id}: {} ({}x{}, preview {}x{}).",
+                                "Render job {id}{what}: {} ({}x{}, crop [{}, {}, {}, {}], preview {}x{}){}.",
                                 path.display(),
                                 full[0],
                                 full[1],
+                                rect[0],
+                                rect[1],
+                                rect[2],
+                                rect[3],
                                 prev[0],
-                                prev[1]
+                                prev[1],
+                                sha.as_deref()
+                                    .map(|s| format!(", sha256={s}"))
+                                    .unwrap_or_default()
                             )),
                             ContentBlock::image(
                                 base64::engine::general_purpose::STANDARD.encode(jpeg),

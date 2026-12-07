@@ -17,6 +17,7 @@ pub mod nodes;
 pub mod object;
 pub mod render;
 pub mod render_cfg;
+pub mod render_passes;
 pub mod scatter;
 pub mod scene;
 pub mod set;

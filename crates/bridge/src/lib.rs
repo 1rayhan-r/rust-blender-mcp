@@ -141,6 +141,15 @@ fn serve_forever(py: Python<'_>, exit_when_orphaned: bool) -> PyResult<()> {
     res
 }
 
+/// Background render worker: renders what a render-arguments JSON asks in
+/// the file this Blender opened, printing progress and per-cell events as
+/// `BMCP_EVENT {json}` lines on stdout. Used by render action=start.
+#[pyfunction]
+#[pyo3(signature = (args, preview_dir=None))]
+fn render_job(py: Python<'_>, args: &str, preview_dir: Option<String>) -> PyResult<()> {
+    ops::render::worker(py, args, preview_dir)
+}
+
 /// One-line description of the bridge state.
 #[pyfunction]
 fn status() -> String {
@@ -174,6 +183,7 @@ fn bmcp_bridge(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(serve_forever, m)?)?;
     m.add_function(wrap_pyfunction!(status, m)?)?;
     m.add_function(wrap_pyfunction!(connection_count, m)?)?;
+    m.add_function(wrap_pyfunction!(render_job, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

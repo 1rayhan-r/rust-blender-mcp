@@ -434,6 +434,20 @@ pub fn preview(bytes: &[u8], max_side: u32) -> anyhow::Result<Vec<u8>> {
     to_jpeg(&fit(img, max_side), 88)
 }
 
+/// The pixels a normalized crop [x0, y0, x1, y1] (top-left origin) covers
+/// in an image of `full` size: half-open [x0, y0, x1, y1], at least 1x1.
+pub fn crop_rect(full: [u32; 2], [x0, y0, x1, y1]: [f32; 4]) -> [u32; 4] {
+    let px = ((x0 * full[0] as f32).floor() as u32).min(full[0].saturating_sub(1));
+    let py = ((y0 * full[1] as f32).floor() as u32).min(full[1].saturating_sub(1));
+    let pw = (((x1 - x0) * full[0] as f32).round() as u32)
+        .max(1)
+        .min(full[0].saturating_sub(px));
+    let ph = (((y1 - y0) * full[1] as f32).round() as u32)
+        .max(1)
+        .min(full[1].saturating_sub(py));
+    [px, py, px + pw, py + ph]
+}
+
 /// Encodes one rendered image (PNG/JPEG/BMP/etc.), optionally cropping to a
 /// normalized [x0, y0, x1, y1] rectangle (top-left origin), as a scaled JPEG.
 /// Returns (jpeg_bytes, full_size, preview_size).
@@ -457,15 +471,8 @@ pub fn crop_preview(
                 && y1 > y0,
             "crop must be [x0, y0, x1, y1] within 0..1 with x1 > x0 and y1 > y0"
         );
-        let px = (x0 * full[0] as f32).floor() as u32;
-        let py = (y0 * full[1] as f32).floor() as u32;
-        let pw = (((x1 - x0) * full[0] as f32).round() as u32)
-            .max(1)
-            .min(full[0].saturating_sub(px));
-        let ph = (((y1 - y0) * full[1] as f32).round() as u32)
-            .max(1)
-            .min(full[1].saturating_sub(py));
-        img = img.crop_imm(px, py, pw, ph);
+        let [px, py, x_end, y_end] = crop_rect(full, [x0, y0, x1, y1]);
+        img = img.crop_imm(px, py, x_end - px, y_end - py);
     }
     let flat = fit(flatten(img), max_side.max(1));
     let preview_size = [flat.width(), flat.height()];
@@ -576,5 +583,27 @@ mod tests {
         )));
         let (r, _) = compare(("a", &pa), ("small", &small), 1024).unwrap();
         assert!(r.resized && r.mae < 1e-9);
+    }
+
+    #[test]
+    fn crop_rects_are_half_open_pixels_inside_the_image() {
+        assert_eq!(crop_rect([96, 64], [0.0, 0.0, 0.5, 0.5]), [0, 0, 48, 32]);
+        assert_eq!(crop_rect([96, 64], [0.0, 0.0, 1.0, 1.0]), [0, 0, 96, 64]);
+        assert_eq!(
+            crop_rect([100, 50], [0.25, 0.5, 0.75, 1.0]),
+            [25, 25, 75, 50]
+        );
+        assert_eq!(
+            crop_rect([10, 10], [0.999, 0.999, 1.0, 1.0]),
+            [9, 9, 10, 10],
+            "at least one pixel"
+        );
+        assert_eq!(crop_rect([10, 10], [1.0, 1.0, 1.0, 1.0]), [9, 9, 10, 10]);
+        // 16-bit pass PNGs decode for previews too.
+        let mut img = image::ImageBuffer::<image::Luma<u16>, Vec<u16>>::new(8, 4);
+        img.put_pixel(1, 1, image::Luma([65535]));
+        let bytes = png(DynamicImage::ImageLuma16(img));
+        let (_, full, prev) = crop_preview(&bytes, Some([0.0, 0.0, 0.5, 0.5]), 64).unwrap();
+        assert_eq!((full, prev), ([8, 4], [4, 2]));
     }
 }

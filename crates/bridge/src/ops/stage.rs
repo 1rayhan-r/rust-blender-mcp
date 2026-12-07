@@ -818,7 +818,7 @@ fn stage(py: Python<'_>, a: &StageArgs) -> OpResult {
 /// keyed by name.
 const VIEWPOINTS: &str = "_bmcp_viewpoints";
 
-fn read_viewpoints(scene: &Obj<'_>) -> Result<Map<String, Value>, OpErr> {
+pub(crate) fn read_viewpoints(scene: &Obj<'_>) -> Result<Map<String, Value>, OpErr> {
     let raw = scene.call_method1("get", (VIEWPOINTS,))?;
     if raw.is_none() {
         return Ok(Map::new());
@@ -908,7 +908,7 @@ fn capture(scene: &Obj<'_>) -> Result<Value, OpErr> {
 }
 
 /// Puts a captured viewpoint back. Returns what could not be restored.
-fn restore(py: Python<'_>, scene: &Obj<'_>, vp: &Value) -> Result<Vec<String>, OpErr> {
+pub(crate) fn restore(py: Python<'_>, scene: &Obj<'_>, vp: &Value) -> Result<Vec<String>, OpErr> {
     let mut skipped = Vec::new();
     let cam_name = vp["camera"]
         .as_str()

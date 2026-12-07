@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- `render passes`: z, mist, normal, position, vector, ao, diffuse_color, glossy_color, emission, shadow, object_index, material_index, cryptomatte_object/material/asset, denoising_albedo/normal, uv and light_groups, enabled on every rendered view layer for that render only. Names the engine cannot render are rejected with the valid list. `pass_format=exr_multilayer` (default) writes one multilayer EXR, or `<stem>_passes.exr` next to an output in another format; `pass_format=png` writes one viewable `<stem>_<pass>.png` per pass (depth and mist normalized to 16 bit with near/far reported, normals remapped to 0..1, index and cryptomatte passes as flat ID colours with a legend).
+- `render index_passes=auto` numbers rendered objects and materials for the index passes and returns the legend; `light_groups=per_light|per_collection` makes one Cycles light group per light or collection plus the world, so each can be rebalanced in compositing. Both are undone after the render.
+- `render cameras` (globs) and `viewpoints` (saved with `stage`) render several cells into one directory as `<camera>.<ext>`, each with size and SHA-256. A failed cell does not stop the others. `skip_existing` keeps outputs that pass a size, header, end-marker and pixel-size check, so an interrupted run resumes where it stopped.
+- `render` takes `file_format` (png, jpeg, exr, exr_multilayer, tiff, mp4 for animations), `color_depth`, `crop_to_region` and `exposures` (extra tonemapped files from the same render). `device`, `denoise`, `time_limit` and `region` also apply to `run` and `start`, for that render only; GPU needs a compute device enabled and preferences are never changed.
+- Background render jobs run the same render code as `run` in a background Blender that loads the bridge. `status` reports every cell (state, output, bytes, SHA-256, time), `progress {done, total}` and the running cell's fraction from Blender's `Sample n/N` log. `image` picks a cell with `camera` and a pass PNG with `pass`, and reports `full_resolution`, `crop_rect` and `sha256`. `start` refuses to run when the output's file system has less free space than `BMCP_MIN_FREE_GB` (default 2). A job writes the requested `file_format` (PNG when no output is given) instead of always PNG.
+
 ## 0.3.0
 
 ### Breaking
