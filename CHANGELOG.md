@@ -9,6 +9,11 @@
 - `look` has diagnostic shadings: `clay`, `face_orientation` (front blue, back red), `material_id` (a flat colour per material, with the legend in the structured result) and `uv_checker` (a UV grid, naming meshes without UVs). `wireframe` now also works through the scene camera. Every temporary material, image and setting is removed or restored after the capture.
 - `look labels=true` marks each target's centre and name on the picture and returns the 2D positions per view. `crop` zooms into part of the frame at full detail without moving the camera. `clip` overrides the camera's clipping range for one look.
 - `look view=compare` shows two images side by side with an amplified difference heatmap and returns MAE, RMSE, max_diff and the share of changed pixels.
+- `scene` manages view layers with `view_layer_action`: list them with their material override and per-collection exclude, holdout and indirect-only flags; create, activate or delete one; set a material override or collection flags. Only `list` is read-only.
+- `stage` saves named viewpoints in the .blend with `viewpoint_action`: the scene camera's pose, lens, sensor, shift, clipping, depth of field, render resolution and colour management. `load` restores all of them in one call. `list` and `delete` manage them.
+- `file` takes `atomic=true` on `save_as` and `save_copy`. The file is written to a temporary path, checked for a .blend header and a non-zero size, and renamed into place. A failed save leaves an existing file untouched.
+- `file action=validate` reports a .blend's size, header and SHA-256 without changing anything. With `cold_reopen=true` it opens the file in a separate factory-default background Blender, with auto-run scripts off. It then reports object counts, the active camera, the render engine and missing images.
+- Structured data from the bridge is returned to MCP clients as `structuredContent` by every tool.
 
 ## 0.2.3
 

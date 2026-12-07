@@ -104,7 +104,8 @@ fn undo_label(op: &Op) -> Option<&'static str> {
         Op::Uv(_) if op.mutates() => "uv",
         Op::Bake(_) => "bake",
         Op::Animate(a) if !matches!(a.action, AnimateAction::Get) => "animate",
-        Op::Stage(_) => "stage",
+        Op::Stage(_) if op.mutates() => "stage",
+        Op::Scene(_) if op.mutates() => "view_layer",
         _ => return None,
     })
 }
@@ -115,7 +116,8 @@ pub fn run_body(py: Python<'_>, job: &Job, op: &Op) -> OpResult {
         Op::Ping => Ok(Reply::text("pong")),
         Op::Shutdown => Ok(Reply::text("shutting down")),
         Op::Exec(a) => exec::run(py, job, a),
-        Op::Scene(a) => scene::run(py, a),
+        Op::Scene(a) if a.view_layer_action.is_none() => scene::run(py, a),
+        Op::Scene(a) => scene::view_layers(py, a),
         Op::Inspect(a) => inspect::run(py, a),
         Op::Docs(a) => docs::run(py, a),
         Op::Look(a) => look::run(py, a),

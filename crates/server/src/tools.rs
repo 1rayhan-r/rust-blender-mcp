@@ -299,8 +299,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Compact scene overview: settings, collections, and one line per object with the columns you pick. Filter by name glob, type, collection or selection. Start here to learn what exists.",
-        annotations(read_only_hint = true)
+        description = "Compact scene overview: settings, collections, and one line per object with the columns you pick. Filter by name glob, type, collection or selection. Start here to learn what exists. With view_layer_action it manages view layers instead: list them with their material override and per-collection exclude/holdout/indirect_only flags, create, activate, set those, or delete (each change is one undo step)."
     )]
     async fn scene(
         &self,
@@ -546,7 +545,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "The .blend file: info, open, save, save_as, save_copy (a checkpoint that leaves the working file alone; supports compress, no_thumbnail, verify), new, deps (list images/libraries and missing files), relink (find missing assets under roots), and purge (count or remove orphan datablocks). Opening or starting a new file refuses to drop unsaved changes unless told to."
+        description = "The .blend file: info, open, save, save_as, save_copy (a checkpoint that leaves the working file alone; supports compress, no_thumbnail, verify), new, deps (list images/libraries and missing files), relink (find missing assets under roots), purge (count or remove orphan datablocks), and validate (header, size and SHA-256 of a .blend and, with cold_reopen=true, a reopen in a separate background Blender to prove it loads). atomic=true makes save_as and save_copy write a temporary file, check it and rename it into place, so a failed save never damages an existing file. Opening or starting a new file refuses to drop unsaved changes unless told to."
     )]
     async fn file(
         &self,
@@ -729,7 +728,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Set up a scene for a good render in one call: a camera that frames the targets (with optional 2-point architectural perspective, clip, lens shift and depth of field), studio or sun lighting sized to them, a world colour or local HDRI with rotation, a ground plane or shadow catcher, colour management (view transform, exposure, look), and engine, samples and resolution. Everything it makes is named Stage_* and replaced when called again."
+        description = "Set up a scene for a good render in one call: a camera that frames the targets (with optional 2-point architectural perspective, clip, lens shift and depth of field), studio or sun lighting sized to them, a world colour or local HDRI with rotation, a ground plane or shadow catcher, colour management (view transform, exposure, look), and engine, samples and resolution. Everything it makes is named Stage_* and replaced when called again. viewpoint_action saves the scene camera's pose, lens, shift, clipping, depth of field, resolution and colour management under a name in the .blend, and loads, lists or deletes saved viewpoints."
     )]
     async fn stage(
         &self,
