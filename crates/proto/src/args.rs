@@ -83,7 +83,8 @@ impl Op {
             Op::Uv(a) => a.method != UvMethod::Audit,
             Op::Animate(a) => !matches!(a.action, AnimateAction::Get),
             Op::Modifier(a) => !matches!(a.action, ModifierAction::List),
-            Op::Object(_) | Op::Set(_) | Op::MeshEdit(_) | Op::Bake(_) => true,
+            Op::Object(a) => !(a.action == ObjectAction::Delete && a.dry_run),
+            Op::Set(_) | Op::MeshEdit(_) | Op::Bake(_) => true,
             // Plain staging always changes the scene; only listing viewpoints reads.
             Op::Stage(a) => a.viewpoint_action.is_none() || !is_list(&a.viewpoint_action),
             // ExecArgs.read_only is chosen by the caller and only skips the undo
@@ -95,7 +96,7 @@ impl Op {
                 FileAction::Info | FileAction::Deps | FileAction::Validate | FileAction::Diff => {
                     false
                 }
-                FileAction::Relink | FileAction::Purge => !a.dry_run,
+                FileAction::Relink | FileAction::Purge | FileAction::Dedupe => !a.dry_run,
                 _ => true,
             },
             // A step that does not parse is rejected before anything runs,
@@ -150,8 +151,7 @@ pub struct ExecArgs {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SceneArgs {
-    /// Per-object columns. Any of: loc, rot, scale, dims, geo, mats, mods,
-    /// parent, coll, vis, data, anim. Default: loc, dims, geo, mats, mods, parent.
+    /// Columns: loc, rot, scale, dims, geo, mats, mods, parent, coll, vis, data, anim, and as data too matrix, props, light, cam, tris, inst. Default: loc, dims, geo, mats, mods, parent.
     #[serde(default)]
     pub fields: Vec<String>,
     /// Only objects whose name matches this glob (case-insensitive), e.g. "Wall*".
@@ -193,6 +193,9 @@ pub struct SceneArgs {
     /// "" to clear it.
     #[serde(default)]
     pub material_override: Option<String>,
+    /// List the evaluated instances instead of objects, paged (limit at most 1000).
+    #[serde(default)]
+    pub instances: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -592,6 +595,10 @@ pub enum CheckProfile {
     /// Scene-wide health audit: missing images/libraries, texture color spaces,
     /// empty material slots, viewport-vs-render visibility mismatches, and orphans.
     Scene,
+    /// What makes the scene heavy to render: top objects by triangles with
+    /// instances (proxies counted unproxied), textures, duplicate meshes and
+    /// images, coincident objects, subdivision, hidden heavy objects, memory.
+    Heavy,
 }
 
 /// What the bridge handler takes; the tool argument is the action in the merged struct.
@@ -605,9 +612,15 @@ pub struct CheckArgs {
     /// Check the mesh as exported, with modifiers applied (default true).
     #[serde(default)]
     pub evaluated: Option<bool>,
-    /// Triangle budget per object, overriding the profile's.
+    /// Triangle budget per object, overriding the profile's (heavy: 100000).
     #[serde(default)]
     pub max_tris: Option<usize>,
+    /// For heavy: list length (default 20).
+    #[serde(default)]
+    pub top: Option<usize>,
+    /// For heavy: report render subdivision above this (default 2).
+    #[serde(default)]
+    pub max_subdiv: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -812,6 +825,11 @@ pub enum FileAction {
     /// Objects added, removed and modified since a checkpoint .blend (path).
     /// Changes nothing.
     Diff,
+    /// Merge identical datablocks, remapping users: meshes identical element
+    /// for element, images of one file or packed bytes, numbered material
+    /// copies ("Wood.001") with the same node tree. What is not provably
+    /// identical stays and is reported. dry_run only plans.
+    Dedupe,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -842,7 +860,7 @@ pub struct FileArgs {
     /// For relink: directories to search recursively for missing assets.
     #[serde(default)]
     pub roots: Vec<String>,
-    /// For relink and purge: report planned changes without modifying the scene.
+    /// For relink, purge and dedupe: report planned changes only.
     #[serde(default)]
     pub dry_run: bool,
     /// For relink: pack newly resolved images into the .blend file.
@@ -903,6 +921,9 @@ pub struct FileArgs {
     /// export they override the preset and the typed fields.
     #[serde(default)]
     pub options: Map<String, Value>,
+    /// For dedupe: meshes, images, materials (default all).
+    #[serde(default)]
+    pub kinds: Vec<String>,
 }
 
 impl FileArgs {
@@ -970,6 +991,8 @@ pub enum ObjectAction {
     Transform,
     /// Copy objects (with their own data unless linked=true).
     Duplicate,
+    /// Delete objects. dry_run lists references; include_children; mode unlink
+    /// keeps them and their data. Children that stay are unparented in place.
     Delete,
     /// Parent objects to `parent` keeping their place; parent="" clears it.
     Parent,
@@ -979,7 +1002,9 @@ pub enum ObjectAction {
     Apply,
     /// Move the origin: origin = geometry, bottom, center_of_mass, cursor or [x, y, z].
     Origin,
-    /// Move objects into `collection`, created if missing.
+    /// Collections, by options.mode: move (default; created if missing), link,
+    /// unlink, exclude, create/reparent (under `parent`), rename (to `name`),
+    /// flags (options.hide_render, hide_viewport, hide_select, in any mode).
     Collection,
     /// Make these the selection, the first one active.
     Select,
@@ -999,6 +1024,9 @@ pub enum ObjectAction {
     /// (count, seed, scale_range, yaw_range, min_spacing, exclude,
     /// align_normal). Copies share their data unless linked=false.
     Scatter,
+    /// Lighter viewport, same render: options.display (bounds, wire) or
+    /// options.decimate (ratio 0-1; export, measure and tris see it too); options.clear=true restores.
+    Proxy,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1037,10 +1065,10 @@ pub struct ObjectArgs {
     /// body, ...). For apply and convert: operator options.
     #[serde(default)]
     pub options: Map<String, Value>,
+    /// The new parent object (parent) or parent collection (collection create, reparent).
     #[serde(default)]
     pub parent: Option<String>,
-    /// Target collection, created if missing. For scatter the default is
-    /// "Scatter".
+    /// Target collection, created if missing (scatter: "Scatter"); for create, rename, reparent, flags the one to change.
     #[serde(default)]
     pub collection: Option<String>,
     /// For create: an existing material to assign.
@@ -1081,7 +1109,7 @@ pub struct ObjectArgs {
     /// For drape: rigid_origin (default, the origin goes onto the surface),
     /// rigid_contact (the lowest point touches the surface), or
     /// vertex_project (every vertex follows the surface along -Z, keeping
-    /// its height above the object's bottom).
+    /// its height above the object's bottom). For delete: delete_data or unlink.
     #[serde(default)]
     pub mode: Option<String>,
     /// For drape: extra height above the surface in metres.
@@ -1113,6 +1141,12 @@ pub struct ObjectArgs {
     /// For create of a light: kelvin, 800-20000 (Blender 4.5+).
     #[serde(default)]
     pub temperature: Option<f64>,
+    /// For delete: only list what goes and what refers to it.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// For delete: delete the children too.
+    #[serde(default)]
+    pub include_children: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1918,15 +1952,21 @@ pub struct MeasureArgs {
     /// For placement: largest ground gap or sink in metres (default 0.01).
     #[serde(default)]
     pub tolerance: Option<f64>,
-    /// For check: what the result is for (general, game, print, scene).
+    /// For check: what the result is for (general, game, print, scene, heavy).
     #[serde(default)]
     pub profile: CheckProfile,
     /// For check: check the mesh as exported, with modifiers applied (default true).
     #[serde(default)]
     pub evaluated: Option<bool>,
-    /// For check: triangle budget per object, overriding the profile's.
+    /// For check: triangle budget per object, overriding the profile's (heavy: 100000).
     #[serde(default)]
     pub max_tris: Option<usize>,
+    /// For check heavy: list length (default 20).
+    #[serde(default)]
+    pub top: Option<usize>,
+    /// For check heavy: report render subdivision above this (default 2).
+    #[serde(default)]
+    pub max_subdiv: Option<u32>,
 }
 
 impl MeasureArgs {
@@ -1936,6 +1976,8 @@ impl MeasureArgs {
             profile: self.profile,
             evaluated: self.evaluated,
             max_tris: self.max_tris,
+            top: self.top,
+            max_subdiv: self.max_subdiv,
         }
     }
 }

@@ -315,7 +315,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Compact scene overview: settings, collections, and one line per object with the columns you pick. Filter by name glob, type, collection or selection. Start here to learn what exists. With view_layer_action it manages view layers instead: list them with their material override and per-collection exclude/holdout/indirect_only flags, create, activate, set those, or delete (each change is one undo step)."
+        description = "Compact scene overview: settings, collections, and one line per object with the columns you pick. Filter by name glob, type, collection or selection. Start here to learn what exists. instances=true lists the evaluated instances. With view_layer_action it manages view layers instead: list them with their material override and per-collection exclude/holdout/indirect_only flags, create, activate, set those, or delete (each change is one undo step)."
     )]
     async fn scene(
         &self,
@@ -509,7 +509,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Files: the .blend (info, open, save, save_as, save_copy, new, deps, relink, purge, validate, diff) and 3D exchange (export, import). save_copy leaves the working file alone (a checkpoint); atomic=true makes save_as and save_copy write a temporary file, check it and rename it into place, so a failed save never damages an existing file. Opening or starting a new file refuses to drop unsaved changes unless told to. export: presets for unity, unreal, godot, web and print; verify_reimport reads the file back and compares objects, triangles and materials; exports the given objects, else the selection with selected=true, else the whole scene. import: a 3D file, or objects or collections appended or linked from a .blend (one undo step)."
+        description = "Files: the .blend (info, open, save, save_as, save_copy, new, deps, relink, purge, dedupe, validate, diff) and 3D exchange (export, import). save_copy leaves the working file alone (a checkpoint); atomic=true makes save_as and save_copy write a temporary file, check it and rename it into place, so a failed save never damages an existing file. Opening or starting a new file refuses to drop unsaved changes unless told to. export: presets for unity, unreal, godot, web and print; verify_reimport reads the file back and compares objects, triangles and materials; exports the given objects, else the selection with selected=true, else the whole scene. import: a 3D file, or objects or collections appended or linked from a .blend (one undo step)."
     )]
     async fn file(
         &self,
@@ -625,7 +625,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Objects without a script: create primitives, lights, cameras, empties, text, curves from points or splines and collection instances; transform (yaw_only keeps objects upright); duplicate; delete; parent; join; apply transforms; move the origin; move to a collection; select; show or hide; rename; convert to mesh; drop onto the surface below; drape onto chosen surface objects (rigidly by origin or lowest point, optionally tilted to the surface normal, or vertex by vertex); scatter seeded copies (linked by default) over surface meshes, avoiding exclude footprints, with structured placement data; set or remove custom properties. shared_policy decides what apply, origin, convert and join do to data shared with other objects. Takes names or globs. One undo step."
+        description = "Objects without a script: create primitives, lights, cameras, empties, text, curves from points or splines and collection instances; transform (yaw_only keeps objects upright); duplicate; delete; parent; join; apply transforms; move the origin; collections (move, create, rename, reparent, flags); select; show or hide; rename; convert to mesh; drop onto the surface below; drape onto chosen surface objects (rigidly by origin or lowest point, optionally tilted to the surface normal, or vertex by vertex); scatter seeded copies (linked by default) over surface meshes, avoiding exclude footprints, with structured placement data; set or remove custom properties; proxy (lighter viewport only). shared_policy decides what apply, origin, convert and join do to data shared with other objects. Takes names or globs. One undo step."
     )]
     async fn object(
         &self,
@@ -710,7 +710,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Spatial facts in world space with modifiers applied, picked by action: bounds, distance, raycast (one or a batch, with hit material), overlaps, islands, nearest surface points, camera_pick (image [x, y] to object/face/material), surface_sample (a height grid), section (a plane through meshes) and placement (ground gap, tilt, no-go overlap). Use it to place things precisely, inspect renders and find floating or interpenetrating parts. check validates meshes or the whole scene for a destination (profile general, game, print or scene) and reports problems with counts: non-manifold edges, flipped normals, zero-area faces, loose vertices, n-gons, missing UVs, unapplied scale, triangle budget, watertightness; scene profile: missing textures and libraries, wrong colour spaces, visibility mismatches, orphans. mesh_edit does the fixing. Results also come back as structured data.",
+        description = "Spatial facts in world space with modifiers applied, picked by action: bounds, distance, raycast (one or a batch, with hit material), overlaps, islands, nearest surface points, camera_pick (image [x, y] to object/face/material), surface_sample (a height grid), section (a plane through meshes) and placement (ground gap, tilt, no-go overlap). Use it to place things precisely, inspect renders and find floating or interpenetrating parts. check validates meshes or the whole scene for a destination (profile general, game, print, scene or heavy) and reports problems with counts: non-manifold edges, flipped normals, zero-area faces, loose vertices, n-gons, missing UVs, unapplied scale, triangle budget, watertightness; scene profile: missing textures and libraries, wrong colour spaces, visibility mismatches, orphans; heavy: render weight. mesh_edit does the fixing. Results also come back as structured data.",
         annotations(read_only_hint = true)
     )]
     async fn measure(

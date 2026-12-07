@@ -5,10 +5,14 @@ pub mod batch;
 pub mod camera_path;
 pub mod check;
 pub mod curve_spec;
+pub mod dedupe;
 pub mod docs;
 pub mod exec;
 pub mod filediff;
+pub mod heavy;
+pub mod identity;
 pub mod inspect;
+pub mod inventory;
 pub mod io;
 pub mod look;
 pub mod look_sheets;
@@ -20,10 +24,12 @@ pub mod mesh_edit;
 pub mod modifier;
 pub mod nodes;
 pub mod object;
+pub mod object_admin;
 pub mod render;
 pub mod render_cfg;
 pub mod scatter;
 pub mod scene;
+pub mod scene_inventory;
 pub mod set;
 pub mod stage;
 pub mod util;
@@ -121,7 +127,7 @@ fn undo_label(op: &Op) -> Option<&'static str> {
         Op::File(a) if a.action == FileAction::Import => "import",
         Op::MeshEdit(a) if a.op == MeshEditOp::SetGeometry => "mesh_set",
         Op::Asset(_) => "asset",
-        Op::Object(_) => "object",
+        Op::Object(_) if op.mutates() => "object",
         Op::Set(_) => "set",
         Op::Modifier(a) if !matches!(a.action, bmcp_proto::ModifierAction::List) => "modifier",
         // A manifest writes a file, not the scene: no undo step, no revision.
@@ -135,6 +141,7 @@ fn undo_label(op: &Op) -> Option<&'static str> {
         Op::Animate(a) if !matches!(a.action, AnimateAction::Get) => "animate",
         Op::Stage(_) if op.mutates() => "stage",
         Op::Scene(_) if op.mutates() => "view_layer",
+        Op::File(a) if a.action == FileAction::Dedupe && op.mutates() => "dedupe",
         _ => return None,
     })
 }

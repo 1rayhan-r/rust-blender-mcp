@@ -13,6 +13,8 @@ pub use uv_align::{
     IslandDirection, island_directions, rotate_islands, spread, texel_density, uv_islands,
 };
 pub mod camera;
+pub mod inventory;
+pub use inventory::*;
 
 /// Raw arrays of one mesh in Blender's layout.
 #[derive(Default, Clone)]

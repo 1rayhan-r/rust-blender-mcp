@@ -255,7 +255,7 @@ fn find_socket<'py>(
     })
 }
 
-fn socket_value_attr(sock: &Obj<'_>) -> Option<&'static str> {
+pub(crate) fn socket_value_attr(sock: &Obj<'_>) -> Option<&'static str> {
     if sock.hasattr("default_value").unwrap_or(false) {
         Some("default_value")
     } else if sock.hasattr("value").unwrap_or(false) {
@@ -304,7 +304,7 @@ fn set_socket_value(
     })
 }
 
-fn is_id_pointer(prop: &Obj<'_>) -> bool {
+pub(crate) fn is_id_pointer(prop: &Obj<'_>) -> bool {
     let mut ty = prop.opt("fixed_type").ok().flatten();
     while let Some(t) = ty {
         if t.string("identifier").is_ok_and(|i| i == "ID") {

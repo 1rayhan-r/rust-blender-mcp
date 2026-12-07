@@ -425,4 +425,89 @@ mod tests {
         liar.extend_from_slice(b"abc");
         assert!(read_frame::<_, Hello>(&mut &liar[..]).is_err());
     }
+
+    #[test]
+    fn inventory_dedupe_and_delete_dry_runs_only_read() {
+        let file = |v: serde_json::Value| Op::File(serde_json::from_value(v).unwrap());
+        let plan = file(serde_json::json!({"action": "dedupe", "dry_run": true}));
+        assert!(!plan.mutates());
+        let run = file(serde_json::json!({"action": "dedupe", "kinds": ["meshes"]}));
+        assert!(run.mutates());
+        let Op::File(a) = &run else { unreachable!() };
+        assert_eq!(
+            (a.action, a.kinds.as_slice()),
+            (FileAction::Dedupe, &["meshes".to_string()][..])
+        );
+
+        let object =
+            |v: serde_json::Value| Op::Object(Box::new(serde_json::from_value(v).unwrap()));
+        let look =
+            object(serde_json::json!({"action": "delete", "objects": ["A"], "dry_run": true}));
+        assert!(!look.mutates());
+        let gone = object(serde_json::json!({"action": "delete", "objects": ["A"],
+                                             "include_children": true, "mode": "unlink"}));
+        assert!(gone.mutates());
+        // dry_run belongs to delete: any other action still counts as a change.
+        assert!(
+            object(serde_json::json!({"action": "proxy", "objects": ["A"], "dry_run": true}))
+                .mutates()
+        );
+
+        let scene: SceneArgs =
+            serde_json::from_value(serde_json::json!({"instances": true, "limit": 5})).unwrap();
+        assert!(scene.instances && !Op::Scene(scene).mutates());
+        let measure: MeasureArgs = serde_json::from_value(serde_json::json!(
+            {"action": "check", "profile": "heavy", "top": 5, "max_subdiv": 3}
+        ))
+        .unwrap();
+        let check = measure.to_check();
+        assert_eq!(
+            (check.profile, check.top, check.max_subdiv),
+            (CheckProfile::Heavy, Some(5), Some(3))
+        );
+        assert!(!Op::Measure(measure).mutates());
+        // A plan written for the old check tool still reaches the heavy profile.
+        let step = BatchStep {
+            op: "check".into(),
+            args: serde_json::json!({"profile": "heavy", "top": 3})
+                .as_object()
+                .cloned()
+                .unwrap(),
+            id: None,
+        };
+        let Ok(Op::Measure(m)) = step.to_op() else {
+            panic!("check steps become measure")
+        };
+        assert_eq!(
+            (m.action, m.to_check().top),
+            (MeasureAction::Check, Some(3))
+        );
+
+        // In a batch, a planning dedupe reads only; a real one changes the scene.
+        let batch = |dry: bool| {
+            Op::Batch(BatchArgs {
+                steps: vec![BatchStep {
+                    op: "file".into(),
+                    args: serde_json::json!({"action": "dedupe", "dry_run": dry})
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                    id: None,
+                }],
+                ..Default::default()
+            })
+        };
+        assert!(!batch(true).mutates() && batch(false).mutates());
+
+        // Older shapes keep their meaning.
+        let old: ObjectArgs =
+            serde_json::from_value(serde_json::json!({"action": "delete", "objects": ["A"]}))
+                .unwrap();
+        assert!(!old.dry_run && !old.include_children && old.mode.is_none());
+        let old: FileArgs = serde_json::from_value(serde_json::json!({"action": "purge"})).unwrap();
+        assert!(old.kinds.is_empty());
+        let old: SceneArgs =
+            serde_json::from_value(serde_json::json!({"fields": ["loc"]})).unwrap();
+        assert!(!old.instances);
+    }
 }

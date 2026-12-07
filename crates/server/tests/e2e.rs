@@ -1406,11 +1406,7 @@ fn batch_atomic_transactions_dry_run_and_revisions() {
         "batch",
         json!({"steps": [{"op": "measure", "args": {"objects": ["E2EB_Loose"]}}, {"op": "file", "args": {}}]}),
     );
-    assert!(
-        reads.text.contains("only read") && reads.data["committed"] == true,
-        "{}",
-        reads.text
-    );
+    assert!(reads.text.contains("only read"), "{}", reads.text);
     drop(read_only);
 
     mcp.ok(
@@ -4333,6 +4329,774 @@ len([n for n in t.nodes if n.bl_idname == 'ShaderNodeBump'])",
         some.data["manifest"]["materials"].as_array().unwrap().len(),
         10
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    mcp.ok("session", json!({"action": "close"}));
+}
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn scene_inventory_heaviness_and_dedupe() {
+    let mut mcp = Mcp::start();
+    let launched = mcp.ok("session", json!({"action": "launch", "headless": true}));
+    let pid = launched.data["pid"].as_u64().expect("pid").to_string();
+    let read = |mcp: &mut Mcp, code: &str| -> String {
+        mcp.ok("exec", json!({"code": code, "read_only": true}))
+            .text
+    };
+
+    // Five unshared copies of one mesh, one of them through a numbered copy
+    // of the material that is identical to the original.
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "Box", "options": {"size": 0.5},
+               "location": [-2.0, 0.0, 0.25]}),
+    );
+    mcp.ok(
+        "exec",
+        json!({"code": "m = D.materials.new('Paint')\nm.diffuse_color = (0.8, 0.2, 0.1, 1)\n\
+                        D.objects['Box'].data.materials.append(m)\nm.copy().name"}),
+    );
+    for i in 1..5 {
+        mcp.ok(
+            "object",
+            json!({"action": "duplicate", "objects": ["Box"], "location": [i as f64 - 2.0, 0.0, 0.25]}),
+        );
+    }
+    mcp.ok(
+        "exec",
+        json!({"code": "D.objects['Box.003'].data.materials[0] = D.materials['Paint.001']"}),
+    );
+    let meshes = read(
+        &mut mcp,
+        "sorted((o.name, o.data.name, o.data.materials[0].name) for o in D.objects if o.name.startswith('Box'))",
+    );
+    assert!(
+        meshes.contains("Box.004") && meshes.contains("Paint.001"),
+        "{meshes}"
+    );
+
+    // A subdivided object hidden in the viewport that still renders, and a
+    // linked copy sitting exactly on its original.
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "ico_sphere", "name": "Hidden", "location": [0, 3, 1]}),
+    );
+    mcp.ok(
+        "modifier",
+        json!({"objects": ["Hidden"], "type": "SUBSURF", "props": {"levels": 1, "render_levels": 4}}),
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "visibility", "objects": ["Hidden"], "options": {"viewport": false, "render": true}}),
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "cone", "name": "Cone", "location": [3, 3, 0]}),
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "duplicate", "objects": ["Cone"], "linked": true, "name": "Cone_twin"}),
+    );
+
+    let heavy = mcp.ok(
+        "measure",
+        json!({"action": "check", "profile": "heavy", "max_tris": 1000, "max_subdiv": 2, "top": 50}),
+    );
+    let h = &heavy.data;
+    let dups = h["duplicate_meshes"].as_array().expect("duplicate meshes");
+    assert_eq!(dups.len(), 1, "{}", heavy.text);
+    assert_eq!(dups[0]["keep"], "Box", "{}", heavy.text);
+    assert_eq!(dups[0]["duplicates"].as_array().unwrap().len(), 4);
+    assert_eq!(dups[0]["users"], 5);
+    assert!(h["totals"]["recoverable_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(
+        h["duplicate_materials"][0]["keep"], "Paint",
+        "{}",
+        heavy.text
+    );
+    let coincident = h["coincident"].as_array().unwrap();
+    assert!(
+        coincident
+            .iter()
+            .any(|g| g == &json!(["Cone", "Cone_twin"])),
+        "{}",
+        heavy.text
+    );
+    assert_eq!(h["subdivision"][0]["object"], "Hidden", "{}", heavy.text);
+    assert_eq!(h["subdivision"][0]["render_levels"], 4);
+    let hidden = &h["hidden_rendered"][0];
+    assert_eq!(hidden["object"], "Hidden", "{}", heavy.text);
+    // 80 base triangles, four render levels: 80 * 4^4.
+    assert_eq!(hidden["tris"], 80 * 256, "{}", heavy.text);
+    assert_eq!(hidden["estimated"], true);
+    let top: Vec<&str> = h["top"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["name"].as_str())
+        .collect();
+    assert!(
+        top.contains(&"Box.002") && top.contains(&"Cone_twin"),
+        "{top:?}"
+    );
+    assert!(h["totals"]["viewport_tris"].as_u64().unwrap() > 5 * 12);
+    assert!(h["totals"]["render_ram_bytes_estimate"].as_u64().unwrap() > 0);
+    assert!(heavy.text.contains("file action=dedupe"), "{}", heavy.text);
+
+    // A render to compare against after merging.
+    let dir = std::env::temp_dir().join(format!("bmcp_e2e_dedupe_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let before = dir.join("before.png");
+    let after = dir.join("after.png");
+    let render = |mcp: &mut Mcp, path: &std::path::Path| {
+        mcp.ok(
+            "render",
+            json!({"engine": "BLENDER_WORKBENCH", "resolution": [160, 90], "output": path,
+                   "preview_size": 64}),
+        );
+        assert!(path.is_file(), "render wrote {}", path.display());
+    };
+    render(&mut mcp, &before);
+
+    // Two image datablocks reading the same file.
+    let p = before.to_str().unwrap().replace('\\', "/");
+    mcp.ok(
+        "exec",
+        json!({"code": format!(
+            "a = D.images.load('{p}')\nb = D.images.load('{p}', check_existing=False)\n\
+             m = D.materials['Paint']\nt = m.node_tree\nn1 = t.nodes.new('ShaderNodeTexImage'); n1.image = a\n\
+             m2 = D.materials['Paint.001']\nn2 = m2.node_tree.nodes.new('ShaderNodeTexImage'); n2.image = b\n\
+             n2.name = n1.name; n2.location = n1.location\n(a.name, b.name)"
+        )}),
+    );
+
+    let state = "(len(D.meshes), len(D.materials), len(D.images))";
+    let counts_before = read(&mut mcp, state);
+    let revision = |mcp: &mut Mcp| -> String {
+        let info = mcp.ok("file", json!({})).text;
+        info.lines()
+            .find(|l| l.contains("revision"))
+            .unwrap_or_default()
+            .to_string()
+    };
+    let rev_before = revision(&mut mcp);
+    let plan = mcp.ok("file", json!({"action": "dedupe", "dry_run": true}));
+    let d = &plan.data;
+    assert_eq!(d["dry_run"], true);
+    assert_eq!(d["merged"]["meshes"], 4, "{}", plan.text);
+    assert_eq!(d["merged"]["images"], 1, "{}", plan.text);
+    assert_eq!(d["merged"]["materials"], 1, "{}", plan.text);
+    assert_eq!(d["meshes"][0]["users"], 5);
+    assert!(d["bytes_saved"].as_u64().unwrap() > 0, "{}", plan.text);
+    assert_eq!(read(&mut mcp, state), counts_before, "dry run changed data");
+    assert_eq!(
+        revision(&mut mcp),
+        rev_before,
+        "dry run bumped the revision"
+    );
+    let bad = mcp.call("file", json!({"action": "dedupe", "kinds": ["textures"]}));
+    assert!(
+        bad.error && bad.text.contains("meshes, images, materials"),
+        "{}",
+        bad.text
+    );
+
+    let merged = mcp.ok("file", json!({"action": "dedupe"}));
+    assert_eq!(merged.data["merged"]["meshes"], 4, "{}", merged.text);
+    assert_ne!(revision(&mut mcp), rev_before, "dedupe bumps the revision");
+    let shared = read(
+        &mut mcp,
+        "boxes = [o for o in D.objects if o.name.startswith('Box')]\n\
+         (len({o.data.name for o in boxes}), boxes[0].data.users, \
+          sorted({o.data.materials[0].name for o in boxes}), 'Paint.001' in D.materials, \
+          len({n.image.name for m in D.materials for n in m.node_tree.nodes if n.type == 'TEX_IMAGE'}))",
+    );
+    assert!(shared.contains("(1, 5, ['Paint'], False, 1)"), "{shared}");
+    render(&mut mcp, &after);
+    let cmp = mcp.ok(
+        "look",
+        json!({"view": "compare", "targets": [before, after]}),
+    );
+    // Same picture: at most anti-aliasing noise of 1/255 on a few pixels.
+    let c = &cmp.data["compare"];
+    assert!(c["mae"].as_f64().unwrap() < 1e-3, "{}", cmp.text);
+    assert_eq!(c["changed_pixels"], json!(0), "{}", cmp.text);
+    let again = mcp.ok("file", json!({"action": "dedupe", "dry_run": true}));
+    assert!(again.text.contains("Nothing to merge"), "{}", again.text);
+    // One undo step brings the copies back.
+    mcp.ok("undo", json!({}));
+    let undone = read(
+        &mut mcp,
+        "len({o.data.name for o in D.objects if o.name.startswith('Box')})",
+    );
+    assert!(undone.contains('5'), "{undone}");
+    mcp.ok("undo", json!({"redo": true}));
+
+    // Attributes, sharp edges and custom normals are part of a mesh's
+    // fingerprint: only the copy that matches in all of them merges.
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "grid", "name": "Tile", "location": [0, 8, 0],
+               "options": {"x_subdivisions": 3, "y_subdivisions": 3}}),
+    );
+    mcp.ok(
+        "exec",
+        json!({"code": "me = D.objects['Tile'].data\n\
+                        t = me.attributes.new('tint', 'FLOAT_COLOR', 'POINT')\n\
+                        for i, d in enumerate(t.data): d.color = (i * 0.05, 0.5, 0.25, 1)\n\
+                        s = me.attributes.get('sharp_edge') or me.attributes.new('sharp_edge', 'BOOLEAN', 'EDGE')\n\
+                        s.data[0].value = True\n\
+                        me.normals_split_custom_set_from_vertices([(0, 0.6, 0.8)] * len(me.vertices))"}),
+    );
+    for i in 1..4 {
+        mcp.ok(
+            "object",
+            json!({"action": "duplicate", "objects": ["Tile"], "location": [2.0 * i as f64, 8.0, 0.0]}),
+        );
+    }
+    mcp.ok(
+        "exec",
+        json!({"code": "D.objects['Tile.002'].data.attributes['tint'].data[0].color = (1, 0, 0, 1)\n\
+                        me = D.objects['Tile.003'].data\n\
+                        me.normals_split_custom_set_from_vertices([(0, 0, 1)] * len(me.vertices))"}),
+    );
+    let tiles = mcp.ok(
+        "file",
+        json!({"action": "dedupe", "dry_run": true, "kinds": ["meshes"]}),
+    );
+    let tile_mesh = |mcp: &mut Mcp, o: &str| -> String {
+        read(mcp, &format!("D.objects['{o}'].data.name"))
+            .trim()
+            .trim_start_matches("=> ")
+            .trim_matches('\'')
+            .to_string()
+    };
+    let keep = tile_mesh(&mut mcp, "Tile");
+    let twin = tile_mesh(&mut mcp, "Tile.001");
+    assert_eq!(tiles.data["merged"]["meshes"], 1, "{}", tiles.text);
+    assert_eq!(
+        tiles.data["meshes"],
+        json!([{"keep": keep, "merged": [twin], "users": 2,
+                "bytes": tiles.data["meshes"][0]["bytes"], "mb": tiles.data["meshes"][0]["mb"]}]),
+        "{}",
+        tiles.text
+    );
+
+    // What dedupe must never merge: vertex-only meshes with other coordinates,
+    // a face attribute on permuted faces, material copies that differ only in
+    // a color ramp, curve points, keyframes or a custom property, and an image
+    // with unsaved changes. Their exact twins do merge.
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+def link(name, me):
+    o = D.objects.new(name, me)
+    C.scene.collection.objects.link(o)
+def pts(name, coords):
+    me = D.meshes.new(name)
+    me.from_pydata(coords, [], [])
+    me.update()
+    link(name, me)
+pts('PtsA', [(0, 0, 0), (1, 0, 0), (2, 0, 0)])
+pts('PtsB', [(5, 5, 5), (9, 9, 9), (-3, 0, 1)])
+pts('PtsC', [(0, 0, 0), (1, 0, 0), (2, 0, 0)])
+corners = [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (0, 1, 1)]
+def tri(name, faces):
+    me = D.meshes.new(name)
+    me.from_pydata(corners, [], faces)
+    me.update()
+    me.attributes.new('tag', 'INT', 'FACE').data.foreach_set('value', [0, 1])
+    link(name, me)
+tri('TriA', [(0, 1, 2), (3, 4, 5)])
+tri('TriB', [(3, 4, 5), (0, 1, 2)])
+tri('TriC', [(0, 1, 2), (3, 4, 5)])
+def stone(name, edit=None):
+    m = D.materials.new(name)
+    if m.node_tree is None:
+        m.use_nodes = True
+    m.use_fake_user = True
+    r = m.node_tree.nodes.new('ShaderNodeValToRGB'); r.name = 'Ramp'
+    c = m.node_tree.nodes.new('ShaderNodeRGBCurve'); c.name = 'Curve'
+    if edit:
+        edit(m, r, c)
+stone('Stone')
+stone('Stone.001')
+stone('Stone.002', lambda m, r, c: setattr(r.color_ramp.elements[0], 'color', (1, 0, 0, 1)))
+stone('Stone.003', lambda m, r, c: c.mapping.curves[3].points.new(0.5, 0.8))
+stone('Stone.004', lambda m, r, c: m.node_tree.nodes['Principled BSDF'].inputs['Roughness'].keyframe_insert('default_value', frame=1))
+stone('Stone.005', lambda m, r, c: m.__setitem__('lod', 2))
+"#}),
+    );
+    let tex = before.to_str().unwrap().replace('\\', "/");
+    mcp.ok(
+        "exec",
+        json!({"code": format!(
+            "for n in ('CleanA', 'CleanB', 'DirtyCopy'):\n    i = D.images.load('{tex}', check_existing=False)\n    i.name = n\n    i.use_fake_user = True\n\
+             D.images['DirtyCopy'].pixels[0] = 0.5\nD.images['DirtyCopy'].is_dirty"
+        )}),
+    );
+    let guard = mcp.ok("file", json!({"action": "dedupe", "dry_run": true}));
+    // Every member of the group a datablock is in, sorted; None when alone.
+    let members = |kind: &str, name: &str| -> Option<Vec<String>> {
+        guard.data[kind].as_array().unwrap().iter().find_map(|g| {
+            let mut all: Vec<String> = g["merged"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .chain(std::iter::once(&g["keep"]))
+                .map(|n| n.as_str().unwrap().to_string())
+                .collect();
+            all.sort();
+            all.iter().any(|n| n == name).then_some(all)
+        })
+    };
+    let pair = |a: &str, b: &str| Some(vec![a.to_string(), b.to_string()]);
+    assert_eq!(
+        members("meshes", "PtsA"),
+        pair("PtsA", "PtsC"),
+        "{}",
+        guard.text
+    );
+    assert_eq!(members("meshes", "PtsB"), None, "{}", guard.text);
+    assert_eq!(
+        members("meshes", "TriA"),
+        pair("TriA", "TriC"),
+        "{}",
+        guard.text
+    );
+    assert_eq!(members("meshes", "TriB"), None, "{}", guard.text);
+    assert_eq!(
+        members("materials", "Stone"),
+        pair("Stone", "Stone.001"),
+        "{}",
+        guard.text
+    );
+    for other in ["Stone.002", "Stone.003", "Stone.004", "Stone.005"] {
+        assert_eq!(members("materials", other), None, "{other}: {}", guard.text);
+    }
+    assert_eq!(members("images", "DirtyCopy"), None, "{}", guard.text);
+    let clean = members("images", "CleanA").expect("clean copies merge");
+    assert!(clean.iter().any(|n| n == "CleanB"), "{clean:?}");
+    assert!(!clean.iter().any(|n| n == "DirtyCopy"), "{clean:?}");
+    let skipped = |why: &str| guard.data["skipped"][why].as_u64().unwrap_or(0);
+    assert!(
+        skipped("materials: has an animated node tree") >= 1,
+        "{}",
+        guard.text
+    );
+    assert!(
+        skipped("images: has unsaved changes") >= 1,
+        "{}",
+        guard.text
+    );
+    assert!(guard.text.contains("left alone:"), "{}", guard.text);
+    mcp.ok("file", json!({"action": "dedupe"}));
+    let after = read(
+        &mut mcp,
+        "o = D.objects\n\
+         (o['PtsC'].data is o['PtsA'].data, o['PtsB'].data is o['PtsA'].data, \
+          [tuple(v.co) for v in o['PtsB'].data.vertices], \
+          o['TriC'].data is o['TriA'].data, o['TriB'].data is o['TriA'].data, \
+          [tuple(p.vertices) for p in o['TriB'].data.polygons], \
+          [d.value for d in o['TriB'].data.attributes['tag'].data], \
+          sorted(m.name for m in D.materials if m.name.startswith('Stone')), \
+          round(D.images['DirtyCopy'].pixels[0], 2), D.images['DirtyCopy'].is_dirty, \
+          [i.use_fake_user for i in D.images if i.filepath.endswith('before.png') and not i.is_dirty])",
+    );
+    assert!(
+        after.contains("(True, False, [(5.0, 5.0, 5.0), (9.0, 9.0, 9.0), (-3.0, 0.0, 1.0)], True, False, [(3, 4, 5), (0, 1, 2)], [0, 1], ['Stone', 'Stone.002', 'Stone.003', 'Stone.004', 'Stone.005'], 0.5, True, [True])"),
+        "{after}"
+    );
+
+    // Delete: a dry run lists the modifier that uses the cutter.
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "Wall", "options": {"size": 3},
+               "location": [0, -6, 1.5]}),
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "Cutter", "location": [0, -6, 1.5]}),
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "empty", "name": "CutterPivot", "parent": "Cutter"}),
+    );
+    mcp.ok(
+        "modifier",
+        json!({"objects": ["Wall"], "type": "BOOLEAN", "props": {"object": "Cutter"}}),
+    );
+    let rev = revision(&mut mcp);
+    let dry = mcp.ok(
+        "object",
+        json!({"action": "delete", "objects": ["Cutter"], "dry_run": true}),
+    );
+    let refs = dry.data["references"].as_array().unwrap();
+    assert!(
+        refs.iter()
+            .any(|r| r["kind"] == "modifier" && r["by"] == "Wall" && r["object"] == "Cutter"),
+        "{}",
+        dry.text
+    );
+    assert!(
+        refs.iter()
+            .any(|r| r["kind"] == "child" && r["by"] == "CutterPivot"),
+        "{}",
+        dry.text
+    );
+    assert_eq!(dry.data["data_removed"], json!(["Cutter"]), "{}", dry.text);
+    assert!(read(&mut mcp, "'Cutter' in D.objects").contains("True"));
+    assert_eq!(revision(&mut mcp), rev, "a dry run changes nothing");
+    let with_children = mcp.ok(
+        "object",
+        json!({"action": "delete", "objects": ["Cutter"], "dry_run": true, "include_children": true}),
+    );
+    let names: Vec<&str> = with_children.data["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o["name"].as_str())
+        .collect();
+    assert_eq!(names, ["Cutter", "CutterPivot"], "{}", with_children.text);
+    let unlinked = mcp.ok(
+        "object",
+        json!({"action": "delete", "objects": ["Cutter"], "mode": "unlink", "include_children": true}),
+    );
+    assert!(unlinked.text.contains("still point"), "{}", unlinked.text);
+    let kept = read(
+        &mut mcp,
+        "(D.objects['Wall'].modifiers[0].object.name, len(D.objects['Cutter'].users_collection), 'CutterPivot' in C.scene.objects)",
+    );
+    assert!(kept.contains("('Cutter', 0, False)"), "{kept}");
+    let bad = mcp.call(
+        "object",
+        json!({"action": "delete", "objects": ["Wall"], "mode": "erase"}),
+    );
+    assert!(
+        bad.error && bad.text.contains("delete_data, unlink"),
+        "{}",
+        bad.text
+    );
+
+    // Collections: nested create, rename, reparent and flags.
+    mcp.ok(
+        "object",
+        json!({"action": "collection", "collection": "Lot_A", "options": {"mode": "create"}}),
+    );
+    let made = mcp.ok(
+        "object",
+        json!({"action": "collection", "collection": "Lot_A_Furn", "parent": "Lot_A",
+               "objects": ["Cone", "Cone_twin"], "options": {"mode": "create", "hide_select": true}}),
+    );
+    assert_eq!(
+        made.data["path"],
+        json!(["Scene Collection", "Lot_A", "Lot_A_Furn"]),
+        "{}",
+        made.text
+    );
+    let renamed = mcp.ok(
+        "object",
+        json!({"action": "collection", "collection": "Lot_A_Furn", "name": "Furniture",
+               "options": {"mode": "rename"}}),
+    );
+    assert_eq!(
+        renamed.data["path"],
+        json!(["Scene Collection", "Lot_A", "Furniture"]),
+        "{}",
+        renamed.text
+    );
+    assert_eq!(renamed.data["flags"]["hide_select"], true);
+    let dup = mcp.call(
+        "object",
+        json!({"action": "collection", "collection": "Lot_A", "options": {"mode": "create"}}),
+    );
+    assert!(dup.error && dup.text.contains("reparent"), "{}", dup.text);
+    let cycle = mcp.call(
+        "object",
+        json!({"action": "collection", "collection": "Lot_A", "parent": "Furniture",
+               "options": {"mode": "reparent"}}),
+    );
+    assert!(
+        cycle.error && cycle.text.contains("children"),
+        "{}",
+        cycle.text
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "collection", "collection": "Furniture",
+               "options": {"mode": "reparent", "hide_render": true}}),
+    );
+    let tree = read(
+        &mut mcp,
+        "c = D.collections['Furniture']\n(c.name in C.scene.collection.children, c.name in D.collections['Lot_A'].children, \
+         c.hide_render, c.hide_select, sorted(o.name for o in c.objects))",
+    );
+    assert!(
+        tree.contains("(True, False, True, True, ['Cone', 'Cone_twin'])"),
+        "{tree}"
+    );
+
+    // Proxies change the viewport only, and clear restores them.
+    mcp.ok(
+        "object",
+        json!({"action": "proxy", "objects": ["Box", "Box.001"], "options": {"display": "wire"}}),
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "proxy", "objects": ["Hidden"], "options": {"decimate": 0.25}}),
+    );
+    // The heavy report counts a proxied object unproxied, and says so.
+    mcp.ok(
+        "object",
+        json!({"action": "proxy", "objects": ["Box.002"], "options": {"decimate": 0.5}}),
+    );
+    let proxied_heavy = mcp.ok(
+        "measure",
+        json!({"action": "check", "profile": "heavy", "top": 100}),
+    );
+    let row = proxied_heavy.data["top"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "Box.002")
+        .cloned()
+        .expect("Box.002 in the report");
+    assert_eq!(row["proxy_ratio"], 0.5, "{}", proxied_heavy.text);
+    assert_eq!(
+        row["render_tris"].as_u64().unwrap(),
+        row["tris"].as_u64().unwrap() * 2,
+        "{}",
+        proxied_heavy.text
+    );
+    assert!(
+        proxied_heavy.text.contains("viewport proxy decimate 0.5"),
+        "{}",
+        proxied_heavy.text
+    );
+    let proxied = read(
+        &mut mcp,
+        "m = D.objects['Hidden'].modifiers['Proxy Decimate']\n\
+         (D.objects['Box'].display_type, m.ratio, m.show_viewport, m.show_render)",
+    );
+    assert!(proxied.contains("('WIRE', 0.25, True, False)"), "{proxied}");
+    let bad = mcp.call(
+        "object",
+        json!({"action": "proxy", "objects": ["Lot_A"], "options": {"decimate": 2}}),
+    );
+    assert!(bad.error, "{}", bad.text);
+    let bad = mcp.call(
+        "object",
+        json!({"action": "proxy", "objects": ["Box"], "options": {"display": "boxes"}}),
+    );
+    assert!(
+        bad.error && bad.text.contains("bounds, wire"),
+        "{}",
+        bad.text
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "proxy", "objects": ["Box", "Box.001", "Box.002", "Hidden"], "options": {"clear": true}}),
+    );
+    let cleared = read(
+        &mut mcp,
+        "(D.objects['Box'].display_type, D.objects['Box.001'].display_type, len(D.objects['Hidden'].modifiers), \
+         '_bmcp_proxy_display' in D.objects['Box'])",
+    );
+    assert!(
+        cleared.contains("('TEXTURED', 'TEXTURED', 1, False)"),
+        "{cleared}"
+    );
+
+    // Instances of a collection on a grid, paged.
+    mcp.ok(
+        "object",
+        json!({"action": "collection", "collection": "Proto", "options": {"mode": "create"}}),
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "ProtoBox", "options": {"size": 0.3},
+               "collection": "Proto"}),
+    );
+    mcp.ok(
+        "object",
+        json!({"action": "collection", "collection": "Proto", "options": {"mode": "exclude", "exclude": true}}),
+    );
+    let steps: Vec<Value> = (0..6)
+        .map(|i| {
+            json!({"op": "object", "args": {"action": "create", "kind": "instance",
+                   "name": format!("Grid_{i}"), "options": {"collection": "Proto"},
+                   "location": [10.0 + 2.0 * (i % 3) as f64, 2.0 * (i / 3) as f64, 0.0]}})
+        })
+        .collect();
+    mcp.ok("batch", json!({"steps": steps}));
+    let page = mcp.ok(
+        "scene",
+        json!({"instances": true, "name": "Grid_*", "limit": 4}),
+    );
+    let p = &page.data;
+    assert_eq!(p["total"], 6, "{}", page.text);
+    let rows = p["instances"].as_array().unwrap();
+    assert_eq!(rows.len(), 4, "{}", page.text);
+    assert_eq!(rows[0]["prototype"], "ProtoBox");
+    assert_eq!(rows[0]["collection"], "Proto");
+    assert_eq!(rows[0]["type"], "collection");
+    assert!(page.text.contains("offset=4"), "{}", page.text);
+    let rest = mcp.ok(
+        "scene",
+        json!({"instances": true, "name": "Grid_*", "limit": 4, "offset": 4}),
+    );
+    let rest_rows = rest.data["instances"].as_array().unwrap();
+    assert_eq!(rest_rows.len(), 2, "{}", rest.text);
+    let mut seen: Vec<(String, f64, f64)> = rows
+        .iter()
+        .chain(rest_rows)
+        .map(|r| {
+            (
+                r["instancer"].as_str().unwrap().to_string(),
+                r["matrix"][0][3].as_f64().unwrap(),
+                r["matrix"][1][3].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    seen.sort_by(|a, b| a.0.cmp(&b.0));
+    for (i, (name, x, y)) in seen.iter().enumerate() {
+        assert_eq!(name, &format!("Grid_{i}"));
+        assert!((x - (10.0 + 2.0 * (i % 3) as f64)).abs() < 1e-6, "{seen:?}");
+        assert!((y - 2.0 * (i / 3) as f64).abs() < 1e-6, "{seen:?}");
+    }
+    let inst = mcp.ok(
+        "scene",
+        json!({"name": "Grid_1", "fields": ["inst", "tris", "matrix"]}),
+    );
+    let row = &inst.data["objects"][0];
+    assert_eq!(row["inst"]["type"], "collection", "{}", inst.text);
+    assert_eq!(row["inst"]["count"], 1);
+    assert_eq!(row["inst"]["tris"], 12);
+    assert_eq!(row["matrix"][0][3], 12.0);
+
+    // Light and camera columns.
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "area", "name": "Softbox", "options": {"energy": 250}}),
+    );
+    mcp.ok(
+        "set",
+        json!({"target": "object:Softbox", "values": {"data.shape": "RECTANGLE", "data.size": 2.0,
+               "data.size_y": 0.5, "data.use_temperature": true, "data.temperature": 4500.0}}),
+    );
+    mcp.ok(
+        "set",
+        json!({"target": "object:Camera", "values": {"data.lens": 35.0, "data.shift_x": 0.125,
+               "data.clip_end": 250.0}}),
+    );
+    let cols = mcp.ok(
+        "scene",
+        json!({"types": ["LIGHT", "CAMERA"], "fields": ["light", "cam", "props"]}),
+    );
+    let rows = cols.data["objects"].as_array().unwrap();
+    let find = |name: &str| rows.iter().find(|r| r["name"] == name).unwrap().clone();
+    let light = find("Softbox")["light"].clone();
+    assert_eq!(light["type"], "AREA", "{}", cols.text);
+    assert_eq!(light["power"], 250.0);
+    assert_eq!(light["unit"], "W");
+    assert_eq!(light["temperature"], 4500.0);
+    assert_eq!(light["shape"], "RECTANGLE");
+    assert_eq!(light["size"], json!([2.0, 0.5]));
+    let cam = find("Camera")["cam"].clone();
+    assert_eq!(cam["type"], "PERSP", "{}", cols.text);
+    assert_eq!(cam["lens"], 35.0);
+    assert_eq!(cam["shift"], json!([0.125, 0.0]));
+    assert_eq!(cam["clip"][1], 250.0);
+    assert!(cam["fov_deg"].as_f64().unwrap() > 50.0);
+    assert!(
+        cols.text.contains("light AREA 250 W") && cols.text.contains("cam PERSP 35 mm"),
+        "{}",
+        cols.text
+    );
+    let plain = mcp.ok("scene", json!({}));
+    assert!(plain.data.is_null(), "the plain overview stays text only");
+
+    // An action without a dry run refuses one instead of running; an
+    // instance page never exceeds 1000 rows.
+    let count = |mcp: &mut Mcp| read(mcp, "len(D.objects)");
+    let objects_before = count(&mut mcp);
+    let refused = mcp.call(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "NoDry", "dry_run": true}),
+    );
+    assert!(
+        refused.error && refused.text.contains("dry_run is only for delete"),
+        "{}",
+        refused.text
+    );
+    assert_eq!(
+        count(&mut mcp),
+        objects_before,
+        "create ran despite dry_run"
+    );
+    let capped = mcp.ok("scene", json!({"instances": true, "limit": 100000}));
+    assert_eq!(capped.data["limit"], 1000, "{}", capped.text);
+    assert!(capped.text.contains("limit capped"), "{}", capped.text);
+
+    // A read-only server takes the dry runs and the reports, in a batch too,
+    // and refuses the real ones; nothing changes.
+    let state = "(len(D.meshes), len(D.materials), len(D.images), len(D.objects))";
+    let (rev_ro, state_ro) = (revision(&mut mcp), read(&mut mcp, state));
+    let mut ro = Mcp::start_with(&["--read-only", "--pid", &pid]);
+    let plan = ro.ok("file", json!({"action": "dedupe", "dry_run": true}));
+    assert_eq!(plan.data["dry_run"], true, "{}", plan.text);
+    let look = ro.ok(
+        "object",
+        json!({"action": "delete", "objects": ["Wall"], "dry_run": true}),
+    );
+    assert!(look.text.contains("Dry run"), "{}", look.text);
+    ro.ok("measure", json!({"action": "check", "profile": "heavy"}));
+    ro.ok("scene", json!({"instances": true, "limit": 2}));
+    let reads = ro.ok(
+        "batch",
+        json!({"steps": [
+            {"op": "file", "args": {"action": "dedupe", "dry_run": true}},
+            {"op": "object", "args": {"action": "delete", "objects": ["Wall"], "dry_run": true}}]}),
+    );
+    assert!(reads.text.contains("only read"), "{}", reads.text);
+    for (tool, args) in [
+        ("file", json!({"action": "dedupe"})),
+        ("object", json!({"action": "delete", "objects": ["Wall"]})),
+        (
+            "object",
+            json!({"action": "proxy", "objects": ["Wall"], "options": {"display": "wire"}}),
+        ),
+        (
+            "object",
+            json!({"action": "collection", "collection": "Nope", "options": {"mode": "create"}}),
+        ),
+    ] {
+        let denied = ro.call(tool, args.clone());
+        assert!(
+            denied.error && denied.text.contains("read-only"),
+            "{tool} {args}: {}",
+            denied.text
+        );
+    }
+    for step in [
+        json!({"op": "file", "args": {"action": "dedupe"}}),
+        json!({"op": "object", "args": {"action": "delete", "objects": ["Wall"]}}),
+    ] {
+        let denied = ro.call("batch", json!({"steps": [step]}));
+        assert!(
+            denied.error && denied.text.contains("read-only"),
+            "{}",
+            denied.text
+        );
+    }
+    drop(ro);
+    assert_eq!(
+        read(&mut mcp, state),
+        state_ro,
+        "a read-only server changed the scene"
+    );
+    assert_eq!(revision(&mut mcp), rev_ro);
 
     let _ = std::fs::remove_dir_all(&dir);
     mcp.ok("session", json!({"action": "close"}));

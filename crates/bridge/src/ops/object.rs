@@ -747,45 +747,6 @@ fn duplicate(py: Python<'_>, a: &ObjectArgs, objs: &[Obj<'_>]) -> OpResult {
     )))
 }
 
-fn delete(py: Python<'_>, objs: &[Obj<'_>]) -> OpResult {
-    update(py);
-    let bpy = bpy(py)?;
-    let doomed: Vec<String> = objs
-        .iter()
-        .map(|o| o.string("name"))
-        .collect::<PyResult<_>>()?;
-    // Children that survive keep their place in the world.
-    let mut orphans = Vec::new();
-    for o in objs {
-        for child in o.g("children")?.each()? {
-            if !doomed.contains(&child.string("name")?) {
-                let world = child.g("matrix_world")?.call_method0("copy")?;
-                orphans.push((child, world));
-            }
-        }
-    }
-    let mut datas = Vec::new();
-    let coll = bpy.path("data.objects")?;
-    for o in objs {
-        if let Some(d) = o.opt("data")? {
-            datas.push(d);
-        }
-        coll.call_method("remove", (o,), Some(&kwargs!(py, "do_unlink" => true)))?;
-    }
-    for (child, world) in &orphans {
-        child.setattr("matrix_world", world)?;
-    }
-    remove_orphans(py, datas);
-    let mut text = format!("Deleted {} object(s): {}.", doomed.len(), doomed.join(", "));
-    if !orphans.is_empty() {
-        text.push_str(&format!(
-            " {} child object(s) were unparented and kept in place.",
-            orphans.len()
-        ));
-    }
-    Ok(Reply::text(text))
-}
-
 fn origin(py: Python<'_>, a: &ObjectArgs, objs: &[Obj<'_>]) -> OpResult {
     let how = a.origin.clone().unwrap_or_else(|| json!("geometry"));
     object_mode(py)?;
@@ -1259,6 +1220,14 @@ fn drape(py: Python<'_>, a: &ObjectArgs, objs: &[Obj<'_>]) -> OpResult {
 }
 
 pub fn run(py: Python<'_>, a: &ObjectArgs) -> OpResult {
+    // Before anything runs: an action without a dry run must not run when one
+    // was asked for.
+    if a.dry_run && a.action != ObjectAction::Delete {
+        return Err(invalid(format!(
+            "dry_run is only for delete; {:?} has no dry run (use batch dry_run to check arguments)",
+            a.action
+        )));
+    }
     if a.action == ObjectAction::Create {
         return create(py, a);
     }
@@ -1272,8 +1241,11 @@ pub fn run(py: Python<'_>, a: &ObjectArgs) -> OpResult {
         && a.options
             .get("mode")
             .and_then(|v| v.as_str())
-            .is_some_and(|m| m.eq_ignore_ascii_case("exclude"))
-    {
+            .is_some_and(|m| {
+                ["exclude", "create", "rename", "reparent", "flags"]
+                    .iter()
+                    .any(|x| m.eq_ignore_ascii_case(x))
+            }) {
         Vec::new()
     } else {
         lookup::objects(py, &a.objects)?
@@ -1294,7 +1266,7 @@ pub fn run(py: Python<'_>, a: &ObjectArgs) -> OpResult {
             Ok(Reply::text(lines.join("\n")))
         }
         ObjectAction::Duplicate => duplicate(py, a, &objs),
-        ObjectAction::Delete => delete(py, &objs),
+        ObjectAction::Delete => crate::ops::object_admin::delete(py, a, &objs),
         ObjectAction::Parent => {
             update(py);
             let Some(wanted) = a.parent.as_deref() else {
@@ -1374,9 +1346,18 @@ pub fn run(py: Python<'_>, a: &ObjectArgs) -> OpResult {
                 .and_then(|v| v.as_str())
                 .unwrap_or("move")
                 .to_lowercase();
+            if matches!(mode.as_str(), "create" | "rename" | "reparent" | "flags") {
+                return crate::ops::object_admin::collection(py, a, &mode, &objs);
+            }
+            let flags = crate::ops::object_admin::collection_flags(a)?;
+            if !["move", "link", "unlink", "exclude"].contains(&mode.as_str()) {
+                return Err(invalid(format!(
+                    "unknown collection mode '{mode}' (move, link, unlink, exclude, create, rename, reparent, flags)"
+                )));
+            }
             let coll = ensure_collection(py, name)?;
             let cname = coll.string("name")?;
-            match mode.as_str() {
+            let reply = match mode.as_str() {
                 "move" => {
                     for o in &objs {
                         move_to_collection(o, &coll)?;
@@ -1442,9 +1423,15 @@ pub fn run(py: Python<'_>, a: &ObjectArgs) -> OpResult {
                     )))
                 }
                 other => Err(invalid(format!(
-                    "unknown collection mode '{other}' (move, link, unlink, exclude)"
+                    "unknown collection mode '{other}' (move, link, unlink, exclude, create, rename, reparent, flags)"
                 ))),
+            };
+            let mut reply = reply?;
+            if !flags.is_empty() {
+                let set = crate::ops::object_admin::apply_collection_flags(&coll, &flags)?;
+                reply.text.push_str(&format!(" Collection {cname}: {set}."));
             }
+            Ok(reply)
         }
         ObjectAction::Select => {
             select_only(py, &objs)?;
@@ -1558,5 +1545,6 @@ pub fn run(py: Python<'_>, a: &ObjectArgs) -> OpResult {
         ObjectAction::CustomProps => custom_props(a, &objs),
         ObjectAction::Drape => drape(py, a, &objs),
         ObjectAction::Scatter => crate::ops::scatter::run(py, a, &objs),
+        ObjectAction::Proxy => crate::ops::object_admin::proxy(a, &objs),
     }
 }

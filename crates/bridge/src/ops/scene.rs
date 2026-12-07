@@ -157,6 +157,9 @@ fn object_line(o: &Obj<'_>, fields: &[String]) -> PyResult<String> {
 }
 
 pub fn run(py: Python<'_>, a: &SceneArgs) -> OpResult {
+    if a.instances {
+        return crate::ops::scene_inventory::instances(py, a);
+    }
     let bpy = bpy(py)?;
     let data = bpy.g("data")?;
     let context = bpy.g("context")?;
@@ -319,6 +322,8 @@ pub fn run(py: Python<'_>, a: &SceneArgs) -> OpResult {
         a.fields.clone()
     };
     let shown: Vec<&(String, Obj<'_>)> = rows.iter().skip(a.offset).take(limit).collect();
+    let rich = crate::ops::scene_inventory::Columns::new(py, &fields)?;
+    let mut rich_rows = Vec::new();
     if total == 0 {
         out.push_str("objects: none match\n");
     } else {
@@ -330,6 +335,14 @@ pub fn run(py: Python<'_>, a: &SceneArgs) -> OpResult {
         ));
         for (_, o) in &shown {
             out.push_str(&object_line(o, &fields)?);
+            if let Some(cols) = &rich {
+                let (parts, row) = cols.row(o)?;
+                for p in parts {
+                    out.push_str("  ");
+                    out.push_str(&p);
+                }
+                rich_rows.push(Value::Object(row));
+            }
             out.push('\n');
         }
         if a.offset + shown.len() < total {
@@ -340,7 +353,11 @@ pub fn run(py: Python<'_>, a: &SceneArgs) -> OpResult {
             ));
         }
     }
-    Ok(Reply::text(out))
+    Ok(Reply {
+        text: out,
+        data: rich.map(|_| json!({"total": total, "offset": a.offset, "objects": rich_rows})),
+        ..Default::default()
+    })
 }
 
 /// Per-collection flags a view layer can set on its layer collections.
