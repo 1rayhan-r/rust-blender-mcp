@@ -4,9 +4,12 @@ use crate::error::{OpErr, OpResult, invalid};
 use crate::ops::io::{call_op, op_kwargs};
 use crate::ops::mesh::read;
 use crate::ops::util::{matrix, mode_set, object_mode, rad, select_only};
-use crate::px::{Obj, Px, bpy, foreach_get_f32, foreach_set_f32, num};
+use crate::px::{Obj, Px, bpy, foreach_get_bool, foreach_get_f32, foreach_set_f32, num};
 use crate::{kwargs, lookup};
-use bmcp_geom::{analyze, normal_sums, planar_basis, planar_uvs, transform_uvs, uv_audit};
+use bmcp_geom::{
+    analyze, island_directions, normal_sums, planar_basis, planar_uvs, rotate_islands, spread,
+    texel_density, transform_uvs, uv_audit, uv_islands,
+};
 use bmcp_proto::{Reply, UvArgs, UvMethod};
 use pyo3::prelude::*;
 use serde_json::{Map, Value, json};
@@ -30,7 +33,11 @@ fn unwrap(py: Python<'_>, a: &UvArgs, o: &Obj<'_>) -> Result<(), OpErr> {
             json!({"PREF_CONTEXT": "ALL_FACES", "PREF_MARGIN_DIV": (margin * 10.0).clamp(0.001, 1.0)}),
         ),
         UvMethod::Pack => ("uv.pack_islands", json!({"margin": margin})),
-        UvMethod::Planar | UvMethod::Transform | UvMethod::Transfer | UvMethod::Audit => {
+        UvMethod::Planar
+        | UvMethod::Transform
+        | UvMethod::Transfer
+        | UvMethod::Audit
+        | UvMethod::Align => {
             unreachable!("handled without operators")
         }
     };
@@ -212,7 +219,15 @@ fn prepare_layer(py: Python<'_>, a: &UvArgs, o: &Obj<'_>) -> Result<(), OpErr> {
     if mesh.g("polygons")?.len()? == 0 {
         return Err(invalid(format!("'{name}' has no faces to unwrap")));
     }
-    let keeps = matches!(a.method, UvMethod::Pack | UvMethod::Transform);
+    let keeps = matches!(
+        a.method,
+        UvMethod::Pack | UvMethod::Transform | UvMethod::Align
+    );
+    let verb = match a.method {
+        UvMethod::Pack => "pack",
+        UvMethod::Align => "align",
+        _ => "transform",
+    };
     let layers = mesh.g("uv_layers")?;
     if let Some(layer) = &a.layer {
         let found = layers.call_method1("get", (layer.as_str(),))?;
@@ -220,12 +235,7 @@ fn prepare_layer(py: Python<'_>, a: &UvArgs, o: &Obj<'_>) -> Result<(), OpErr> {
             found
         } else if keeps {
             return Err(invalid(format!(
-                "'{name}' has no UV layer '{layer}' to {}",
-                if a.method == UvMethod::Pack {
-                    "pack"
-                } else {
-                    "transform"
-                }
+                "'{name}' has no UV layer '{layer}' to {verb}"
             )));
         } else {
             layers.call_method("new", (), Some(&kwargs!(py, "name" => layer.as_str())))?
@@ -239,12 +249,7 @@ fn prepare_layer(py: Python<'_>, a: &UvArgs, o: &Obj<'_>) -> Result<(), OpErr> {
     } else if layers.len()? == 0 {
         if keeps {
             return Err(invalid(format!(
-                "'{name}' has no UVs to {}; unwrap it first",
-                if a.method == UvMethod::Pack {
-                    "pack"
-                } else {
-                    "transform"
-                }
+                "'{name}' has no UVs to {verb}; unwrap it first"
             )));
         }
         layers.call_method("new", (), Some(&kwargs!(py, "name" => "UVMap")))?;
@@ -264,6 +269,9 @@ pub fn run(py: Python<'_>, a: &UvArgs) -> OpResult {
         return Err(invalid(
             "transform needs scale [u, v], offset [u, v] or rotation (degrees)",
         ));
+    }
+    if a.method == UvMethod::Align {
+        return align(py, a);
     }
     object_mode(py)?;
     let mut objs = lookup::meshes(py, &a.objects)?;
@@ -383,6 +391,10 @@ fn audit(py: Python<'_>, a: &UvArgs) -> OpResult {
     if objs.is_empty() {
         return Ok(Reply::text("No mesh objects to audit."));
     }
+    if a.edge.is_some() {
+        one_mesh_for_edge(objs.len())?;
+    }
+    let (unit_scale, unit_label) = world_unit(py)?;
     let mut lines = Vec::new();
     let mut report = Vec::new();
     let mut problems = 0usize;
@@ -472,6 +484,20 @@ fn audit(py: Python<'_>, a: &UvArgs) -> OpResult {
                 lines.push(format!("{name}: {faces} faces"));
             }
         }
+        if data.uv.is_some() {
+            let co = world_points(o, &data.co)?;
+            let unit = (unit_scale, unit_label);
+            texel_and_direction(
+                a,
+                o,
+                &data,
+                &co,
+                unit,
+                &mut entry,
+                &mut issues,
+                lines.last_mut(),
+            )?;
+        }
         entry.insert("has_custom_normals".into(), json!(has_custom));
         if let Some((smooth, flat)) = corners {
             entry.insert(
@@ -500,6 +526,273 @@ fn audit(py: Python<'_>, a: &UvArgs) -> OpResult {
     }
     Ok(Reply {
         text,
+        data: Some(json!({"objects": report})),
+        blobs: Vec::new(),
+    })
+}
+
+/// Tolerance on texture direction that audit and align report against.
+const DIRECTION_TOLERANCE_DEG: f64 = 3.0;
+
+/// The world direction of align and audit: `direction`, or the edge between
+/// two vertices of the object. None when neither is given.
+fn world_direction(a: &UvArgs, o: &Obj<'_>, co: &[[f64; 3]]) -> Result<Option<[f64; 3]>, OpErr> {
+    let d = match (a.direction, a.edge) {
+        (Some(_), Some(_)) => {
+            return Err(invalid(
+                "give direction [x, y, z] or edge [v0, v1], not both",
+            ));
+        }
+        (Some(d), None) => d,
+        (None, Some([v0, v1])) => {
+            let n = co.len();
+            if v0 >= n || v1 >= n {
+                return Err(invalid(format!(
+                    "edge [{v0}, {v1}] names a vertex '{}' does not have (it has {n}, indices 0-{})",
+                    o.string("name")?,
+                    n.saturating_sub(1)
+                )));
+            }
+            let (p, q) = (co[v0], co[v1]);
+            [q[0] - p[0], q[1] - p[1], q[2] - p[2]]
+        }
+        (None, None) => return Ok(None),
+    };
+    let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if !l.is_finite() || l < 1e-12 {
+        return Err(invalid(
+            "the direction has no length: give a non-zero direction or two distinct vertices",
+        ));
+    }
+    Ok(Some([d[0] / l, d[1] / l, d[2] / l]))
+}
+
+fn deg(r: f64) -> f64 {
+    (r.to_degrees() * 1000.0).round() / 1000.0
+}
+
+/// An edge is two vertex indices of one mesh.
+fn one_mesh_for_edge(n: usize) -> Result<(), OpErr> {
+    if n == 1 {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "edge holds vertex indices of one mesh, but {n} objects match; give one object or use direction"
+    )))
+}
+
+/// World units in metres, and how the density in them is called: the scene's
+/// unit scale, or Blender units when the scene has no unit system.
+fn world_unit(py: Python<'_>) -> Result<(f64, &'static str), OpErr> {
+    let units = bpy(py)?.path("context.scene.unit_settings")?;
+    let scale = units.f("scale_length")?;
+    Ok(
+        if units.string("system")? == "NONE" || !(scale.is_finite() && scale > 0.0) {
+            (1.0, "units per UV unit")
+        } else {
+            (scale, "m per UV unit")
+        },
+    )
+}
+
+/// Texel density and, with a direction, island orientation for audit.
+#[allow(clippy::too_many_arguments)]
+fn texel_and_direction(
+    a: &UvArgs,
+    o: &Obj<'_>,
+    data: &bmcp_geom::MeshData,
+    co: &[[f64; 3]],
+    (scale, label): (f64, &str),
+    entry: &mut Map<String, Value>,
+    issues: &mut Vec<String>,
+    line: Option<&mut String>,
+) -> Result<(), OpErr> {
+    let mut said = Vec::new();
+    if let Some((lo, mid, hi)) = spread(&texel_density(data, co)) {
+        let (lo, mid, hi) = (lo * scale, mid * scale, hi * scale);
+        let r = |v: f64| (v * 1e6).round() / 1e6;
+        entry.insert(
+            "texel_density".into(),
+            json!({"min": r(lo), "median": r(mid), "max": r(hi), "unit": label}),
+        );
+        said.push(format!(
+            "{} {label} (min {}, max {})",
+            num(mid),
+            num(lo),
+            num(hi)
+        ));
+    }
+    if let Some(d) = world_direction(a, o, co)?
+        && let Some(islands) = uv_islands(data)
+    {
+        let dirs = island_directions(data, co, &islands, d);
+        let measured: Vec<_> = dirs.iter().flatten().collect();
+        let off: Vec<f64> = measured.iter().map(|i| i.angle.abs()).collect();
+        let worst = off.iter().copied().fold(0.0f64, f64::max);
+        let over = measured
+            .iter()
+            .filter(|i| (i.angle.abs() + i.spread).to_degrees() > DIRECTION_TOLERANCE_DEG)
+            .count();
+        entry.insert(
+            "orientation".into(),
+            json!({
+                "direction": d,
+                "islands": dirs.len(),
+                "islands_measured": measured.len(),
+                "max_deg": deg(worst),
+                "islands_over_tolerance": over,
+                "tolerance_deg": DIRECTION_TOLERANCE_DEG,
+                "per_island": measured.iter().take(100).map(|i| json!({
+                    "island": i.island, "faces": i.faces,
+                    "angle_deg": deg(i.angle), "spread_deg": deg(i.spread),
+                })).collect::<Vec<_>>(),
+            }),
+        );
+        if measured.is_empty() {
+            said.push("the direction is perpendicular to every island".into());
+        } else {
+            said.push(format!("direction off +U by up to {} deg", num(deg(worst))));
+        }
+        if over > 0 {
+            issues.push(format!(
+                "{over} of {} islands more than {DIRECTION_TOLERANCE_DEG} deg off the direction",
+                measured.len()
+            ));
+        }
+    }
+    if let Some(l) = line
+        && !said.is_empty()
+    {
+        l.push_str(&format!(", {}", said.join(", ")));
+    }
+    Ok(())
+}
+
+/// method=align: rotates islands so the direction runs along +U.
+fn align(py: Python<'_>, a: &UvArgs) -> OpResult {
+    if a.direction.is_none() && a.edge.is_none() {
+        return Err(invalid(
+            "align needs direction [x, y, z] (world space) or edge [v0, v1] (two vertex indices of one object)",
+        ));
+    }
+    object_mode(py)?;
+    let objs = lookup::meshes(py, &a.objects)?;
+    if a.edge.is_some() {
+        one_mesh_for_edge(objs.len())?;
+    }
+    let mut lines = Vec::new();
+    let mut report = Vec::new();
+    let mut done_data = std::collections::HashSet::new();
+    for o in &objs {
+        let name = o.string("name")?;
+        // Objects that share one mesh share its UVs: align them once.
+        if let Ok(data_name) = o.g("data").and_then(|d| d.string("name"))
+            && !done_data.insert(data_name.clone())
+        {
+            lines.push(format!(
+                "{name}: shares mesh '{data_name}' with an object handled above, already done"
+            ));
+            continue;
+        }
+        prepare_layer(py, a, o)?;
+        let mesh = o.g("data")?;
+        let layer = mesh.path("uv_layers.active")?;
+        let mut m = read(&mesh, false)?;
+        let mut uv = foreach_get_f32(&layer.g("uv")?, "vector", m.loop_verts.len() * 2)?;
+        m.uv = Some(uv.clone());
+        let co = world_points(o, &m.co)?;
+        let d = world_direction(a, o, &co)?.expect("checked above");
+        let islands = uv_islands(&m).expect("the mesh has UVs");
+        let n = islands.iter().max().map(|x| *x as usize + 1).unwrap_or(0);
+        // The islands holding selected faces, or all of them.
+        let nf = m.faces();
+        let selected = foreach_get_bool(&mesh.g("polygons")?, "select", nf)?;
+        let mut chosen = vec![false; n];
+        for (f, isl) in islands.iter().enumerate() {
+            if selected[f] != 0 {
+                chosen[*isl as usize] = true;
+            }
+        }
+        let by_selection = chosen.iter().any(|c| *c);
+        if !by_selection {
+            chosen = vec![true; n];
+        }
+        let before = island_directions(&m, &co, &islands, d);
+        let rotations: Vec<Option<f64>> = (0..n)
+            .map(|i| {
+                if !chosen[i] {
+                    return None;
+                }
+                before[i].as_ref().map(|b| -b.angle)
+            })
+            .collect();
+        rotate_islands(&m, &mut uv, &islands, &rotations);
+        write_uvs(&mesh, &uv)?;
+        m.uv = Some(uv);
+        let after = island_directions(&m, &co, &islands, d);
+        let rotated: Vec<usize> = (0..n).filter(|i| rotations[*i].is_some()).collect();
+        let skipped = (0..n)
+            .filter(|i| chosen[*i] && before[*i].is_none())
+            .count();
+        let (mut residual, mut worst_face) = (0.0f64, 0.0f64);
+        let mut turned = Vec::new();
+        for i in &rotated {
+            if let Some(x) = &after[*i] {
+                residual = residual.max(x.angle.abs() + x.spread);
+                worst_face = worst_face.max(x.angle.abs() + x.max_spread);
+            }
+            turned.push(json!({
+                "island": i,
+                "rotated_deg": deg(rotations[*i].unwrap_or(0.0)),
+                "residual_deg": after[*i].as_ref().map(|x| deg(x.angle.abs() + x.spread)),
+            }));
+        }
+        let within = residual.to_degrees() <= DIRECTION_TOLERANCE_DEG;
+        let mut line = format!(
+            "{name}: layer {}, {} of {n} island(s) rotated{}, residual {} deg{}",
+            layer.string("name")?,
+            rotated.len(),
+            if by_selection {
+                " (selected faces)"
+            } else {
+                ""
+            },
+            num(deg(residual)),
+            if rotated.is_empty() {
+                String::new()
+            } else if within {
+                format!(" (within {DIRECTION_TOLERANCE_DEG})")
+            } else {
+                format!(
+                    " (OVER {DIRECTION_TOLERANCE_DEG}: the islands are distorted; unwrap again or split them)"
+                )
+            }
+        );
+        if skipped > 0 {
+            line.push_str(&format!(
+                ", {skipped} island(s) left alone (the direction is perpendicular to them)"
+            ));
+        }
+        lines.push(line);
+        report.push(json!({
+            "object": name,
+            "islands": n,
+            "rotated": rotated.len(),
+            "skipped_perpendicular": skipped,
+            "by_selection": by_selection,
+            "residual_deg": deg(residual),
+            "max_face_deg": deg(worst_face),
+            "within_tolerance": within,
+            "tolerance_deg": DIRECTION_TOLERANCE_DEG,
+            "direction": d,
+            "per_island": turned.into_iter().take(100).collect::<Vec<_>>(),
+        }));
+    }
+    Ok(Reply {
+        text: format!(
+            "Aligned UV islands to the direction along +U:\n{}",
+            lines.join("\n")
+        ),
         data: Some(json!({"objects": report})),
         blobs: Vec::new(),
     })

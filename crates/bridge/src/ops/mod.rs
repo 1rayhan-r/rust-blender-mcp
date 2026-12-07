@@ -9,6 +9,7 @@ pub mod inspect;
 pub mod io;
 pub mod look;
 pub mod material;
+pub mod material_inv;
 pub mod measure;
 pub mod mesh;
 pub mod mesh_edit;
@@ -119,7 +120,10 @@ fn undo_label(op: &Op) -> Option<&'static str> {
         Op::Object(_) => "object",
         Op::Set(_) => "set",
         Op::Modifier(a) if !matches!(a.action, bmcp_proto::ModifierAction::List) => "modifier",
-        Op::Material(_) if op.mutates() => "material",
+        // A manifest writes a file, not the scene: no undo step, no revision.
+        Op::Material(a) if op.mutates() && a.action != bmcp_proto::MaterialAction::Manifest => {
+            "material"
+        }
         Op::MeshEdit(_) => "mesh_edit",
         Op::Uv(_) if op.mutates() => "uv",
         Op::Bake(_) => "bake",

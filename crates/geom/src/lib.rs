@@ -3,6 +3,16 @@
 
 use std::collections::HashMap;
 
+mod shading;
+mod uv_align;
+pub use shading::{
+    Feed, Fix, ImageUse, KELVIN_RANGE, MapRole, NameRole, ambiguity, blackbody, image_role,
+    name_role, repair_plan, resolve_role, udim_tile_path,
+};
+pub use uv_align::{
+    IslandDirection, island_directions, rotate_islands, spread, texel_density, uv_islands,
+};
+
 /// Raw arrays of one mesh in Blender's layout.
 #[derive(Default, Clone)]
 pub struct MeshData {

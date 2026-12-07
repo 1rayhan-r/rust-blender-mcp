@@ -75,6 +75,9 @@ impl Op {
             Op::Material(a) => match a.action {
                 MaterialAction::List => false,
                 MaterialAction::Textures => !matches!(a.mode.as_deref(), None | Some("list")),
+                MaterialAction::Repair => !a.dry_run,
+                // Writes a file, never the scene.
+                MaterialAction::Manifest => a.path.is_some(),
                 _ => true,
             },
             Op::Uv(a) => a.method != UvMethod::Audit,
@@ -1049,6 +1052,9 @@ pub struct ObjectArgs {
     /// For scatter: minimum distance in XY between two placed copies.
     #[serde(default)]
     pub min_spacing: Option<f64>,
+    /// For create of a light: kelvin, 800-20000 (Blender 4.5+).
+    #[serde(default)]
+    pub temperature: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1124,14 +1130,24 @@ pub enum MaterialAction {
     Set,
     /// Assign an existing material to objects.
     Assign,
-    /// All materials with their main values and users.
+    /// Materials with main values and users, filtered (`objects`, `name`
+    /// glob, emissive) and paged.
     List,
     /// Swap material `name` for `replace_with` in every slot of `objects`
     /// (default: every object in the scene), keeping slot indices.
     Replace,
-    /// Image datablocks: `mode` list (default, read-only), pack, unpack or
-    /// set_colorspace, on `images` (names or globs; default all).
+    /// Image datablocks: `mode` list (default, read-only, UDIM tiles
+    /// checked), pack, unpack, set_colorspace, replace (repoint one image to
+    /// `path`) or reload, on `images` (names or globs; default all).
     Textures,
+    /// Fix FBX and OBJ imports: data maps Non-Color, colour maps sRGB, Normal
+    /// Map and Bump nodes, gloss inverted into Roughness, opacity into Alpha.
+    /// Roles from file-name suffixes and sockets fed. Scope as list.
+    Repair,
+    /// JSON of materials: values, maps (input, path, colour space, UDIM
+    /// tiles, nodes between) and mapping. Returned, or written to `path`.
+    /// Scope as list.
+    Manifest,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1164,7 +1180,8 @@ pub struct MaterialArgs {
     /// metallic, normal, emission, alpha.
     #[serde(default)]
     pub textures: Map<String, Value>,
-    /// Objects that receive the material (names or globs).
+    /// Objects (names or globs) that get the material; for list, repair and
+    /// manifest, the scope.
     #[serde(default)]
     pub objects: Vec<String>,
     /// Material slot to fill. Default: replace all slots.
@@ -1188,15 +1205,39 @@ pub struct MaterialArgs {
     /// For replace: the material that takes the place of `name`.
     #[serde(default)]
     pub replace_with: Option<String>,
-    /// For textures: list (default), pack, unpack or set_colorspace.
+    /// For textures: list (default), pack, unpack, set_colorspace, replace, reload.
     #[serde(default)]
     pub mode: Option<String>,
     /// For textures: image names or globs. Default: every image.
     #[serde(default)]
     pub images: Vec<String>,
-    /// For textures set_colorspace: e.g. "sRGB" or "Non-Color".
+    /// For textures set_colorspace and replace: e.g. "sRGB" or "Non-Color".
     #[serde(default)]
     pub colorspace: Option<String>,
+    /// For list: materials to skip.
+    #[serde(default)]
+    pub offset: Option<usize>,
+    /// For list: page size (default 200, max 1000).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// For list: all inputs; for textures, manifest: image sizes.
+    #[serde(default)]
+    pub detail: bool,
+    /// For list: light-emitting only.
+    #[serde(default)]
+    pub emissive: bool,
+    /// For repair: report only.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// For manifest: the file to write; for replace: the new image.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// For set: emission colour, kelvin 800-20000.
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    /// For reload: also images with unsaved edits.
+    #[serde(default)]
+    pub discard_changes: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1415,8 +1456,12 @@ pub enum UvMethod {
     /// (nearest face, interpolated).
     Transfer,
     /// Read-only report: UV layers, coverage, degenerate faces, islands
-    /// outside 0-1, custom normals.
+    /// outside 0-1, custom normals, texel density and, given `direction`,
+    /// island angles from +U.
     Audit,
+    /// Rotate islands (selected faces', else all) so `direction` (a vector:
+    /// up to 180 degrees of turn) or `edge` runs along +U.
+    Align,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1459,6 +1504,12 @@ pub struct UvArgs {
     /// For transfer: the object whose UVs are copied.
     #[serde(default)]
     pub source: Option<String>,
+    /// For align and audit: world direction [x, y, z] along +U.
+    #[serde(default)]
+    pub direction: Option<[f64; 3]>,
+    /// For align and audit: direction as an edge [v0, v1] of one mesh.
+    #[serde(default)]
+    pub edge: Option<[usize; 2]>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2044,6 +2095,43 @@ mod tests {
         assert!(!file(FileAction::Validate).mutates());
         assert!(!file(FileAction::Info).mutates());
         assert!(file(FileAction::SaveCopy).mutates());
+    }
+
+    #[test]
+    fn repair_dry_run_and_manifest_without_path_are_read_only() {
+        let material = |v: Value| Op::Material(serde_json::from_value(v).unwrap());
+        assert!(!material(json!({"action": "repair", "dry_run": true})).mutates());
+        assert!(material(json!({"action": "repair"})).mutates());
+        assert!(!material(json!({"action": "manifest"})).mutates());
+        assert!(material(json!({"action": "manifest", "path": "/tmp/m.json"})).mutates());
+        assert!(
+            !material(
+                json!({"action": "list", "detail": true, "emissive": true, "offset": 5, "limit": 2})
+            )
+            .mutates()
+        );
+        assert!(
+            material(json!({"action": "textures", "mode": "replace", "path": "/x.png"})).mutates()
+        );
+        assert!(material(json!({"action": "textures", "mode": "reload"})).mutates());
+        let uv = |v: Value| Op::Uv(serde_json::from_value(v).unwrap());
+        assert!(uv(json!({"objects": ["A"], "method": "align", "direction": [1, 0, 0]})).mutates());
+        assert!(
+            !uv(json!({"objects": ["A"], "method": "audit", "direction": [1, 0, 0]})).mutates()
+        );
+        let step = step("material", json!({"action": "repair", "dry_run": true}));
+        assert!(!step.to_op().unwrap().mutates());
+    }
+
+    #[test]
+    fn inventory_arguments_are_optional() {
+        let m: MaterialArgs = serde_json::from_str("{}").unwrap();
+        assert!(m.offset.is_none() && m.limit.is_none() && !m.detail && !m.emissive);
+        assert!(!m.dry_run && m.path.is_none() && m.temperature.is_none() && !m.discard_changes);
+        let u: UvArgs = serde_json::from_str(r#"{"objects": []}"#).unwrap();
+        assert!(u.direction.is_none() && u.edge.is_none());
+        let o: ObjectArgs = serde_json::from_str(r#"{"action": "create"}"#).unwrap();
+        assert!(o.temperature.is_none());
     }
 
     #[test]

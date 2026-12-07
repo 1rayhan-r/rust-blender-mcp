@@ -652,7 +652,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Principled materials from plain values: colour, metallic, roughness, emission, alpha, transmission, and image textures per channel (wired with correct colour spaces and normal map), with texture tiling via uv_scale, uv_offset and uv_rotation. set creates or updates and can assign to objects; linked_policy decides what happens to values aimed at texture-driven inputs. assign and list do the rest; replace swaps one material for another across objects keeping slots; textures lists, packs, unpacks or sets the colour space of images. For anything more elaborate use nodes."
+        description = "Principled materials from plain values: colour, metallic, roughness, emission, alpha, transmission, and image textures per channel (correct colour spaces and normal map wired), with tiling via uv_scale, uv_offset and uv_rotation. set creates or updates and can assign to objects; linked_policy decides what happens to values aimed at texture-driven inputs. assign and list do the rest; replace swaps one material for another keeping slots; textures lists, packs, unpacks, recolours, repoints or reloads images; repair fixes imported FBX and OBJ materials; manifest gives JSON. For anything more elaborate use nodes."
     )]
     async fn material(
         &self,
@@ -672,7 +672,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "UVs: smart project, seam-based unwrap, cube, cylinder, sphere, lightmap pack, repack existing islands, planar projection (optionally in real-world metres per tile), transform (scale, rotate, offset existing UVs), transfer from another object, and a read-only audit (coverage, degenerate faces, islands outside 0-1, custom normals). Can write to a named UV layer. Needed before textures and baking."
+        description = "UVs: smart project, seam-based unwrap, cube, cylinder, sphere, lightmap pack, repack existing islands, planar projection (optionally in real-world metres per tile), transform (scale, rotate, offset existing UVs), transfer from another object, align (islands to a direction along +U), and a read-only audit (coverage, degenerate faces, islands outside 0-1, custom normals, texel density, orientation). Can write to a named UV layer. Needed before textures and baking."
     )]
     async fn uv(&self, Parameters(args): Parameters<UvArgs>) -> Result<CallToolResult, McpError> {
         self.run(Op::Uv(args)).await

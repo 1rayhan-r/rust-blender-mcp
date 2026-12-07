@@ -3,10 +3,9 @@
 
 use crate::error::{OpResult, invalid};
 use crate::lookup;
-use crate::ops::nodes;
 use crate::ops::util::{assign_material, rad};
+use crate::ops::{material_inv, nodes};
 use crate::px::{Obj, Px, bpy, num};
-use crate::rna::floats;
 use bmcp_proto::{MaterialAction, MaterialArgs, NodeSpec, Reply};
 use pyo3::prelude::*;
 use serde_json::{Map, Value, json};
@@ -141,6 +140,29 @@ fn set(py: Python<'_>, a: &MaterialArgs) -> OpResult {
             said.push(format!("{label} {}", num(v)));
         }
     }
+    if let Some(t) = a.temperature {
+        if a.emission.is_some() {
+            return Err(invalid(
+                "give emission (a colour) or temperature (kelvin), not both",
+            ));
+        }
+        let (lo, hi) = bmcp_geom::KELVIN_RANGE;
+        if !(lo..=hi).contains(&t) {
+            return Err(invalid(format!(
+                "temperature must be {lo}-{hi} K, got {}",
+                num(t)
+            )));
+        }
+        let c = bmcp_geom::blackbody(t);
+        inputs.insert("Emission Color".into(), json!([c[0], c[1], c[2], 1.0]));
+        said.push(format!(
+            "emission {} K ({}, {}, {})",
+            num(t),
+            num(c[0]),
+            num(c[1]),
+            num(c[2])
+        ));
+    }
     if let Some(e) = &a.emission {
         let c = color(e, "emission")?;
         inputs.insert("Emission Color".into(), json!(c));
@@ -153,7 +175,7 @@ fn set(py: Python<'_>, a: &MaterialArgs) -> OpResult {
     }
     let mut auto_strength = false;
     // An emission colour does nothing at the default strength of zero.
-    if (a.emission.is_some() || a.textures.contains_key("emission"))
+    if (a.emission.is_some() || a.temperature.is_some() || a.textures.contains_key("emission"))
         && a.emission_strength.is_none()
     {
         let current = if fresh {
@@ -260,6 +282,10 @@ fn set(py: Python<'_>, a: &MaterialArgs) -> OpResult {
     let mut out = Map::new();
     out.insert("material".into(), json!(material.string("name")?));
     out.insert("created".into(), json!(!existed));
+    if let Some(t) = a.temperature {
+        out.insert("temperature_k".into(), json!(t));
+        out.insert("emission_color".into(), json!(bmcp_geom::blackbody(t)));
+    }
     if !unlinked.is_empty() {
         out.insert("unlinked".into(), json!(unlinked));
     }
@@ -470,95 +496,6 @@ fn map_textures(tree: &Obj<'_>, a: &MaterialArgs) -> Result<(String, Value), cra
     Ok((text, Value::Object(info)))
 }
 
-fn list(py: Python<'_>) -> OpResult {
-    let data = bpy(py)?.g("data")?;
-    let mut users: std::collections::HashMap<String, Vec<String>> = Default::default();
-    for o in data.g("objects")?.each()? {
-        for slot in o.g("material_slots")?.each()? {
-            if let Some(m) = slot.opt("material")? {
-                let list = users.entry(m.string("name")?).or_default();
-                let name = o.string("name")?;
-                if !list.contains(&name) {
-                    list.push(name);
-                }
-            }
-        }
-    }
-    let all = data.g("materials")?.each()?;
-    if all.is_empty() {
-        return Ok(Reply::text("No materials."));
-    }
-    let mut lines = Vec::new();
-    for m in all.iter().take(200) {
-        let name = m.string("name")?;
-        let mut parts = Vec::new();
-        let bsdf = match m.opt("node_tree")? {
-            Some(tree) => find_node(&tree, "ShaderNodeBsdfPrincipled")?,
-            None => None,
-        };
-        match bsdf {
-            Some(node) => {
-                let inputs = node.g("inputs")?;
-                for (label, key) in [
-                    ("base", "Base Color"),
-                    ("metallic", "Metallic"),
-                    ("roughness", "Roughness"),
-                    ("alpha", "Alpha"),
-                    ("emission", "Emission Strength"),
-                ] {
-                    let Ok(sock) = inputs.get_item(key) else {
-                        continue;
-                    };
-                    if sock.b("is_linked")? {
-                        parts.push(format!("{label} <linked>"));
-                        continue;
-                    }
-                    let v = sock.g("default_value")?;
-                    match floats(&v) {
-                        Some(c) => parts.push(format!(
-                            "{label} ({}, {}, {})",
-                            num(c[0]),
-                            num(c[1]),
-                            num(c[2])
-                        )),
-                        None => {
-                            let f: f64 = v.extract().unwrap_or(0.0);
-                            let default = matches!(
-                                (key, f),
-                                ("Alpha", 1.0) | ("Emission Strength", 0.0) | ("Metallic", 0.0)
-                            );
-                            if !default {
-                                parts.push(format!("{label} {}", num(f)));
-                            }
-                        }
-                    }
-                }
-            }
-            None => parts.push("custom nodes".into()),
-        }
-        let on = users
-            .get(&name)
-            .map(|u| {
-                let shown: Vec<&str> = u.iter().take(8).map(|s| s.as_str()).collect();
-                format!(
-                    "on {}{}",
-                    shown.join(", "),
-                    if u.len() > 8 {
-                        format!(" and {} more", u.len() - 8)
-                    } else {
-                        String::new()
-                    }
-                )
-            })
-            .unwrap_or_else(|| "unused".into());
-        lines.push(format!("{name} | {} | {on}", parts.join(", ")));
-    }
-    if all.len() > 200 {
-        lines.push(format!("... {} more", all.len() - 200));
-    }
-    Ok(Reply::text(lines.join("\n")))
-}
-
 /// Swaps one material for another in the slots of the given objects.
 fn replace(py: Python<'_>, a: &MaterialArgs) -> OpResult {
     let (Some(name), Some(with)) = (a.name.as_deref(), a.replace_with.as_deref()) else {
@@ -671,9 +608,72 @@ fn pick_images<'py>(
     Ok(out)
 }
 
-fn image_info(py: Python<'_>, image: &Obj<'_>) -> PyResult<Value> {
-    let size: Vec<i64> = image.g("size")?.extract().unwrap_or_default();
+/// Tiles of a UDIM image: the numbers loaded, those whose file is
+/// missing, and numbered files next to them that the image does not load.
+fn udim_check(abspath: &str, tiles: &[u32]) -> Value {
+    let missing: Vec<u32> = tiles
+        .iter()
+        .copied()
+        .filter(|t| {
+            bmcp_geom::udim_tile_path(abspath, *t)
+                .is_none_or(|p| !std::path::Path::new(&p).exists())
+        })
+        .collect();
+    let mut unloaded = Vec::new();
+    if let Some((pre, post)) = abspath.split_once("<UDIM>") {
+        let p = std::path::Path::new(pre);
+        let (dir, head) = if pre.ends_with(['/', '\\']) {
+            (p.to_path_buf(), String::new())
+        } else {
+            (
+                p.parent().map(|d| d.to_path_buf()).unwrap_or_default(),
+                p.file_name()
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            )
+        };
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if let Some(mid) = name
+                    .strip_prefix(head.as_str())
+                    .and_then(|r| r.strip_suffix(post))
+                    && mid.len() == 4
+                    && let Ok(n) = mid.parse::<u32>()
+                    && (1001..=2000).contains(&n)
+                    && !tiles.contains(&n)
+                {
+                    unloaded.push(n);
+                }
+            }
+        }
+        unloaded.sort_unstable();
+    }
+    json!({"tiles": tiles, "missing_tiles": missing, "unloaded_tiles": unloaded})
+}
+
+/// Size of an image in pixels. Loaded images and generated ones give theirs
+/// for free; any other is decoded only when `read` is set, else None.
+fn image_size(image: &Obj<'_>, source: &str, read: bool) -> Option<Vec<i64>> {
+    if read || image.b("has_data").unwrap_or(false) {
+        return image.g("size").ok()?.extract().ok();
+    }
+    (source == "GENERATED")
+        .then(|| {
+            Some(vec![
+                image.i("generated_width").ok()?,
+                image.i("generated_height").ok()?,
+            ])
+        })
+        .flatten()
+}
+
+/// What list, manifest and textures say about an image. Pixels that are
+/// not loaded stay unread unless `read_size` asks: a 8K PNG takes 0.4 s to
+/// decode.
+pub(crate) fn image_info(py: Python<'_>, image: &Obj<'_>, read_size: bool) -> PyResult<Value> {
     let source = image.string("source")?;
+    let size = image_size(image, &source, read_size);
     let filepath = image.string("filepath")?;
     let packed = image.opt("packed_file")?.is_some();
     let abspath: String = if filepath.is_empty() {
@@ -687,10 +687,37 @@ fn image_info(py: Python<'_>, image: &Obj<'_>) -> PyResult<Value> {
             )?
             .extract()?
     };
-    let missing = source == "FILE"
-        && !packed
-        && (abspath.is_empty() || !std::path::Path::new(&abspath).exists());
-    Ok(json!({
+    // A UDIM set made in Blender has no file to be missing.
+    let generated = source == "TILED" && filepath.is_empty() && !packed;
+    let udim = if source == "TILED" {
+        let tiles: Vec<u32> = image
+            .g("tiles")?
+            .each()?
+            .iter()
+            .filter_map(|t| t.i("number").ok().map(|n| n as u32))
+            .collect();
+        Some(if generated {
+            json!({"tiles": tiles, "missing_tiles": [], "unloaded_tiles": [], "generated": true})
+        } else {
+            udim_check(&abspath, &tiles)
+        })
+    } else {
+        None
+    };
+    let missing = match &udim {
+        Some(u) => {
+            !packed
+                && !generated
+                && (abspath.is_empty()
+                    || u["missing_tiles"].as_array().is_some_and(|m| !m.is_empty()))
+        }
+        None => {
+            source == "FILE"
+                && !packed
+                && (abspath.is_empty() || !std::path::Path::new(&abspath).exists())
+        }
+    };
+    let mut info = json!({
         "name": image.string("name")?,
         "size": size,
         "source": source,
@@ -700,19 +727,154 @@ fn image_info(py: Python<'_>, image: &Obj<'_>) -> PyResult<Value> {
         "colorspace": image.path("colorspace_settings.name")?.extract::<String>()?,
         "missing": missing,
         "users": image.i("users")?,
+    });
+    if let Some(u) = udim {
+        info["udim"] = u;
+    }
+    Ok(info)
+}
+
+/// Refuses a colour space name this Blender does not know, listing those
+/// it does.
+fn check_colorspace(image: &Obj<'_>, space: &str) -> Result<(), crate::error::OpErr> {
+    let valid: Vec<String> = image
+        .path("colorspace_settings.bl_rna.properties")?
+        .get_item("name")?
+        .g("enum_items")?
+        .each()?
+        .iter()
+        .filter_map(|i| i.string("identifier").ok())
+        .collect();
+    if !valid.iter().any(|v| v == space) {
+        return Err(invalid(format!(
+            "unknown colorspace '{space}'. Valid: {}",
+            valid.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// textures mode=replace: points one image at another file. The image
+/// datablock stays, so every node and material using it keeps its links;
+/// the colour space is kept unless `colorspace` is given.
+fn replace_file(
+    py: Python<'_>,
+    a: &MaterialArgs,
+    images: &[Obj<'_>],
+) -> Result<Value, crate::error::OpErr> {
+    let path = a.path.as_deref().unwrap_or_default();
+    if images.len() != 1 {
+        let names: Vec<String> = images
+            .iter()
+            .take(20)
+            .filter_map(|i| i.string("name").ok())
+            .collect();
+        return Err(invalid(format!(
+            "replace repoints one image; {} match: {}",
+            images.len(),
+            names.join(", ")
+        )));
+    }
+    let image = &images[0];
+    let name = image.string("name")?;
+    if image.opt("packed_file")?.is_some() {
+        return Err(invalid(format!(
+            "image '{name}' is packed in the .blend; unpack it first (textures mode=unpack) to point it at a file"
+        )));
+    }
+    let source = image.string("source")?;
+    if !matches!(source.as_str(), "FILE" | "TILED") {
+        return Err(invalid(format!(
+            "image '{name}' is {} rather than a file; only file and UDIM images can be repointed",
+            source.to_lowercase()
+        )));
+    }
+    let abs: String = bpy(py)?.path("path.abspath")?.call1((path,))?.extract()?;
+    let tiled = source == "TILED";
+    let tokens = path.contains("<UDIM>") || path.contains("<UVTILE>");
+    if tiled && !tokens {
+        return Err(invalid(format!(
+            "image '{name}' is a UDIM set: give a path with a <UDIM> token, e.g. /maps/wall.<UDIM>.png"
+        )));
+    }
+    if tiled {
+        let tiles: Vec<u32> = image
+            .g("tiles")?
+            .each()?
+            .iter()
+            .filter_map(|t| t.i("number").ok().map(|n| n as u32))
+            .collect();
+        let check = udim_check(&abs, &tiles);
+        if check["missing_tiles"]
+            .as_array()
+            .is_some_and(|m| !m.is_empty())
+        {
+            return Err(invalid(format!(
+                "tiles {} have no file for {abs}",
+                check["missing_tiles"]
+            )));
+        }
+    } else if !std::path::Path::new(&abs).is_file() {
+        return Err(invalid(format!("no file at {abs}")));
+    }
+    if let Some(space) = &a.colorspace {
+        check_colorspace(image, space)?;
+    }
+    let old = image.string("filepath")?;
+    let space: String = image.path("colorspace_settings.name")?.extract()?;
+    image.setattr("filepath", path)?;
+    image.call_method0("reload")?;
+    // Loading may guess a colour space from the new file: keep the old one.
+    let wanted = a.colorspace.clone().unwrap_or(space.clone());
+    image
+        .path("colorspace_settings")?
+        .setattr("name", wanted.as_str())?;
+    // Blender reports a file it cannot decode as an image of 0 x 0 pixels.
+    let size: Vec<i64> = image.g("size")?.extract().unwrap_or_default();
+    if size.len() < 2 || size[0] <= 0 || size[1] <= 0 {
+        let _ = image.setattr("filepath", old.as_str());
+        let _ = image.call_method0("reload");
+        let _ = image
+            .path("colorspace_settings")
+            .and_then(|c| c.setattr("name", space.as_str()));
+        return Err(invalid(format!(
+            "{abs} did not load as an image (corrupt or not a supported format); '{name}' keeps {}",
+            if old.is_empty() {
+                "its tiles"
+            } else {
+                old.as_str()
+            }
+        )));
+    }
+    Ok(json!({
+        "image": name,
+        "old": old,
+        "new": path,
+        "abspath": abs,
+        "size": size,
+        "colorspace": wanted,
+        "colorspace_before": space,
     }))
 }
 
 fn textures(py: Python<'_>, a: &MaterialArgs) -> OpResult {
     let mode = a.mode.as_deref().unwrap_or("list");
-    if !matches!(mode, "list" | "pack" | "unpack" | "set_colorspace") {
+    if !matches!(
+        mode,
+        "list" | "pack" | "unpack" | "set_colorspace" | "replace" | "reload"
+    ) {
         return Err(invalid(format!(
-            "unknown textures mode '{mode}' (list, pack, unpack, set_colorspace)"
+            "unknown textures mode '{mode}' (list, pack, unpack, set_colorspace, replace, reload)"
         )));
     }
     if mode == "set_colorspace" && a.images.is_empty() {
         return Err(invalid(
             "set_colorspace needs images (names or globs) and colorspace",
+        ));
+    }
+    if mode == "replace" && (a.images.is_empty() || a.path.is_none()) {
+        return Err(invalid(
+            "replace needs images (the one image to repoint) and path (the new file)",
         ));
     }
     let images = pick_images(py, &a.images)?;
@@ -725,6 +887,8 @@ fn textures(py: Python<'_>, a: &MaterialArgs) -> OpResult {
     }
     let mut changed = Vec::new();
     let mut failed = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    let mut replaced: Option<Value> = None;
     match mode {
         "pack" => {
             for image in &images {
@@ -758,40 +922,53 @@ fn textures(py: Python<'_>, a: &MaterialArgs) -> OpResult {
             let space = a.colorspace.as_deref().ok_or_else(|| {
                 invalid("set_colorspace needs colorspace, e.g. \"sRGB\" or \"Non-Color\"")
             })?;
-            let valid: Vec<String> = images[0]
-                .path("colorspace_settings.bl_rna.properties")?
-                .get_item("name")?
-                .g("enum_items")?
-                .each()?
-                .iter()
-                .filter_map(|i| i.string("identifier").ok())
-                .collect();
-            if !valid.iter().any(|v| v == space) {
-                return Err(invalid(format!(
-                    "unknown colorspace '{space}'. Valid: {}",
-                    valid.join(", ")
-                )));
-            }
+            check_colorspace(&images[0], space)?;
             for image in &images {
                 image.path("colorspace_settings")?.setattr("name", space)?;
                 changed.push(image.string("name")?);
             }
         }
+        "replace" => {
+            replaced = Some(replace_file(py, a, &images)?);
+            changed.push(images[0].string("name")?);
+        }
+        "reload" => {
+            for image in &images {
+                let name = image.string("name")?;
+                let source = image.string("source")?;
+                let on_disk = matches!(source.as_str(), "FILE" | "TILED" | "SEQUENCE" | "MOVIE")
+                    && !image.string("filepath")?.is_empty();
+                if !on_disk {
+                    continue;
+                }
+                // Reloading throws away edits that were never saved.
+                if image.b("is_dirty").unwrap_or(false) && !a.discard_changes {
+                    skipped.push(name);
+                    continue;
+                }
+                match image.call_method0("reload") {
+                    Ok(_) => changed.push(name),
+                    Err(e) => failed.push(format!("{name}: {}", crate::error::describe(py, &e))),
+                }
+            }
+        }
         _ => {}
     }
+    let read_size = a.detail || mode == "replace";
     let infos: Vec<Value> = images
         .iter()
-        .map(|i| image_info(py, i))
+        .map(|i| image_info(py, i, read_size))
         .collect::<PyResult<_>>()?;
+    let unread = infos.iter().filter(|i| i["size"].is_null()).count();
     let mut lines = Vec::new();
     for info in infos.iter().take(200) {
         let size = &info["size"];
-        let mut parts = vec![
-            info["name"].as_str().unwrap_or_default().to_string(),
-            format!("{}x{}", size[0], size[1]),
-            info["source"].as_str().unwrap_or_default().to_lowercase(),
-            info["colorspace"].as_str().unwrap_or_default().to_string(),
-        ];
+        let mut parts = vec![info["name"].as_str().unwrap_or_default().to_string()];
+        if !size.is_null() {
+            parts.push(format!("{}x{}", size[0], size[1]));
+        }
+        parts.push(info["source"].as_str().unwrap_or_default().to_lowercase());
+        parts.push(info["colorspace"].as_str().unwrap_or_default().to_string());
         if info["packed"] == true {
             parts.push("packed".into());
         }
@@ -821,6 +998,24 @@ fn textures(py: Python<'_>, a: &MaterialArgs) -> OpResult {
         ),
         "pack" => format!("Packed {} image(s):", changed.len()),
         "unpack" => format!("Unpacked {} image(s):", changed.len()),
+        "replace" => {
+            let r = replaced.as_ref().expect("replace sets it");
+            format!(
+                "Image {} now reads {} (was {}); every node using it keeps its links:",
+                r["image"].as_str().unwrap_or_default(),
+                r["new"].as_str().unwrap_or_default(),
+                r["old"].as_str().unwrap_or_default()
+            )
+        }
+        "reload" => format!(
+            "Reloaded {} image(s){}:",
+            changed.len(),
+            if missing > 0 {
+                format!(", {missing} still missing on disk")
+            } else {
+                String::new()
+            }
+        ),
         _ => format!(
             "Set colorspace {} on {} image(s):",
             a.colorspace.as_deref().unwrap_or_default(),
@@ -832,10 +1027,27 @@ fn textures(py: Python<'_>, a: &MaterialArgs) -> OpResult {
     if !failed.is_empty() {
         text.push_str(&format!("\nFailed: {}", failed.join("; ")));
     }
+    if !skipped.is_empty() {
+        text.push_str(&format!(
+            "\nSkipped, unsaved edits (discard_changes=true reloads them): {}",
+            skipped.join(", ")
+        ));
+    }
+    if unread > 0 && mode == "list" {
+        text.push_str(&format!(
+            "\nSize shown for loaded or generated images only; detail=true reads {unread} more (decodes them)."
+        ));
+    }
     let mut data = json!({"images": infos});
     if mode != "list" {
         data["changed"] = json!(changed);
         data["failed"] = json!(failed);
+    }
+    if mode == "reload" {
+        data["skipped"] = json!(skipped);
+    }
+    if let Some(r) = replaced {
+        data["replaced"] = r;
     }
     Ok(Reply {
         text,
@@ -847,7 +1059,9 @@ fn textures(py: Python<'_>, a: &MaterialArgs) -> OpResult {
 pub fn run(py: Python<'_>, a: &MaterialArgs) -> OpResult {
     match a.action {
         MaterialAction::Set => set(py, a),
-        MaterialAction::List => list(py),
+        MaterialAction::List => material_inv::list(py, a),
+        MaterialAction::Repair => material_inv::repair(py, a),
+        MaterialAction::Manifest => material_inv::manifest(py, a),
         MaterialAction::Replace => replace(py, a),
         MaterialAction::Textures => textures(py, a),
         MaterialAction::Assign => {
