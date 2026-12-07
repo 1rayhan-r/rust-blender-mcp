@@ -3361,3 +3361,162 @@ o.data.name"}),
     );
     assert!(uv.text.contains("shares mesh"), "{}", uv.text);
 }
+
+/// Black-box sweep: every action of every tool with no arguments, then each
+/// tool with wrong or extreme ones. Nothing may crash Blender, hang, or come
+/// back as a bridge bug, and the scene must still answer afterwards.
+#[test]
+#[ignore = "needs Blender installed"]
+fn every_action_with_missing_or_hostile_arguments_fails_cleanly() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    mcp.ok(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "Fuzz_Cube"}),
+    );
+
+    let listing = mcp.request("tools/list", json!({}));
+    let tools = listing["result"]["tools"].as_array().unwrap().clone();
+
+    // Actions that would replace the scene, close the session or start renders.
+    let skip = |tool: &str, key: &str, value: &str| match (tool, key, value) {
+        ("session", ..) | ("undo", ..) | ("batch", ..) => true,
+        ("render", "action", "run" | "start") => true,
+        ("file", "action", "new" | "open" | "save_as" | "save_copy" | "save" | "export") => true,
+        ("scene", ..) | ("bake", ..) => false,
+        _ => false,
+    };
+
+    let mut calls: Vec<(String, Value)> = Vec::new();
+    for tool in &tools {
+        let name = tool["name"].as_str().unwrap().to_string();
+        let schema = &tool["inputSchema"];
+        let mut payloads = vec![
+            json!({}),
+            json!({"action": "zzz", "op": "zzz", "method": "zzz"}),
+            json!({"objects": [""], "target": "", "path": ""}),
+            json!({"objects": 5, "target": 5, "count": "many"}),
+            json!({"objects": null, "options": null, "action": null}),
+            json!({"count": 18446744073709551615u64, "limit": -3, "segments": 4294967296u64,
+                   "slot": 99999999, "size": 1e308, "samples": -1, "levels": 99}),
+            json!({"path": "Z:/no/such/dir/\u{0}x.blend", "output": "?:*<>|"}),
+        ];
+        // Each declared action with nothing else.
+        for key in [
+            "action",
+            "op",
+            "method",
+            "view_layer_action",
+            "viewpoint_action",
+        ] {
+            let Some(prop) = schema["properties"].get(key) else {
+                continue;
+            };
+            let values: Vec<String> = match prop.get("$ref").and_then(Value::as_str) {
+                Some(r) => schema["$defs"][r.trim_start_matches("#/$defs/")]["enum"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                None => prop["enum"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            };
+            for value in values {
+                if !skip(&name, key, &value) {
+                    payloads.push(json!({ key: value }));
+                }
+            }
+        }
+        if matches!(name.as_str(), "session" | "undo" | "batch") {
+            continue;
+        }
+        for p in payloads {
+            calls.push((name.clone(), p));
+        }
+    }
+    assert!(calls.len() > 150, "only {} calls generated", calls.len());
+
+    let mut rejected = 0;
+    for (tool, args) in &calls {
+        let reply = mcp.request("tools/call", json!({"name": tool, "arguments": args}));
+        let text = reply.to_string();
+        if reply.get("error").is_some() || reply["result"]["isError"] == true {
+            rejected += 1;
+        }
+        assert!(
+            !text.contains("bridge bug") && !text.contains("panicked"),
+            "{tool} {args}: {text}"
+        );
+        // Either a protocol-level rejection or a normal result, never silence.
+        assert!(
+            reply.get("error").is_some() || reply.get("result").is_some(),
+            "{tool} {args}: {text}"
+        );
+    }
+
+    assert!(
+        rejected * 2 > calls.len(),
+        "only {rejected} of {} hostile calls were refused",
+        calls.len()
+    );
+    // Still alive, and the scene is as it was.
+    let scene = mcp.ok("scene", json!({}));
+    assert!(scene.text.contains("Fuzz_Cube"), "{}", scene.text);
+    let sum = mcp.ok("exec", json!({"code": "1 + 1", "read_only": true}));
+    assert!(sum.text.contains('2'), "{}", sum.text);
+}
+
+/// Many calls sent without waiting for answers: each reply carries the id of
+/// its own request, nothing is lost or mixed up, and they run one at a time in
+/// Blender in the order they arrived.
+#[test]
+#[ignore = "needs Blender installed"]
+fn pipelined_requests_are_all_answered_in_order() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+
+    let mut ids = Vec::new();
+    for n in 0..40u64 {
+        let id = 10_000 + n;
+        ids.push(id);
+        // Alternate a read and a scene change, each stamping a counter.
+        let (tool, args) = if n % 2 == 0 {
+            (
+                "exec",
+                json!({"code": format!("D.scenes[0]['seq'] = D.scenes[0].get('seq', '') + '{n},'\n{n}"), "label": "seq"}),
+            )
+        } else {
+            ("scene", json!({}))
+        };
+        mcp.send(&json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                         "params": {"name": tool, "arguments": args}}));
+    }
+    let mut seen = std::collections::HashMap::new();
+    while seen.len() < ids.len() {
+        let reply = mcp
+            .replies
+            .recv_timeout(Duration::from_secs(120))
+            .expect("every pipelined call is answered");
+        if let Some(id) = reply["id"].as_u64()
+            && ids.contains(&id)
+        {
+            assert!(reply["result"]["isError"] != true, "{id}: {reply}");
+            assert!(seen.insert(id, reply).is_none(), "{id} answered twice");
+        }
+    }
+    let order = mcp.ok(
+        "exec",
+        json!({"code": "D.scenes[0]['seq']", "read_only": true}),
+    );
+    let expected: String = (0..40).step_by(2).map(|n| format!("{n},")).collect();
+    assert!(order.text.contains(&expected), "{}", order.text);
+}
