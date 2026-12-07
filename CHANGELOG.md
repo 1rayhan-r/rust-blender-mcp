@@ -6,6 +6,9 @@
 - Scene revision: a counter that goes up with every change made through the bridge and with every file opened or started. `scene` and `file` show it; `batch` takes `expected_revision` and refuses to run on a scene that changed since.
 - Tool replies forward their structured data as MCP structured content.
 - `session` list, use and launch show the bridge version, interactive or headless mode, the bridge's capabilities and the server's exec policy, as text and structured content.
+- `look` has diagnostic shadings: `clay`, `face_orientation` (front blue, back red), `material_id` (a flat colour per material, with the legend in the structured result) and `uv_checker` (a UV grid, naming meshes without UVs). `wireframe` now also works through the scene camera. Every temporary material, image and setting is removed or restored after the capture.
+- `look labels=true` marks each target's centre and name on the picture and returns the 2D positions per view. `crop` zooms into part of the frame at full detail without moving the camera. `clip` overrides the camera's clipping range for one look.
+- `look view=compare` shows two images side by side with an amplified difference heatmap and returns MAE, RMSE, max_diff and the share of changed pixels.
 
 ## 0.2.3
 
