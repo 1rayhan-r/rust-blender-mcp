@@ -98,7 +98,7 @@ fn undo_label(op: &Op) -> Option<&'static str> {
         Op::Asset(_) => "asset",
         Op::Object(_) => "object",
         Op::Set(_) => "set",
-        Op::Modifier(_) => "modifier",
+        Op::Modifier(a) if !matches!(a.action, bmcp_proto::ModifierAction::List) => "modifier",
         Op::Material(a) if !matches!(a.action, MaterialAction::List) => "material",
         Op::MeshEdit(_) => "mesh_edit",
         Op::Uv(_) => "uv",
@@ -131,6 +131,12 @@ pub fn run_body(py: Python<'_>, job: &Job, op: &Op) -> OpResult {
         Op::Asset(a) => asset::run(py, a),
         Op::Object(a) => object::run(py, a),
         Op::Set(a) => set::run(py, a),
+        Op::Modifier(a) if matches!(a.action, bmcp_proto::ModifierAction::List) => {
+            let ov = ctx::enter(py)?;
+            let result = modifier::list(py, a);
+            ov.exit();
+            result
+        }
         Op::Modifier(a) => modifier::run(py, a),
         Op::Material(a) => material::run(py, a),
         Op::MeshEdit(a) => mesh_edit::run(py, a),

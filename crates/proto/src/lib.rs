@@ -309,4 +309,25 @@ mod tests {
         };
         assert_eq!(o.location, Some([1.0, 2.5, -3.0]));
     }
+
+    #[test]
+    fn new_object_and_modifier_fields_default_to_legacy_behaviour() {
+        let o: ObjectArgs =
+            serde_json::from_value(serde_json::json!({"action": "apply", "objects": ["A"]}))
+                .unwrap();
+        assert!(o.shared_policy.is_none() && o.props.is_empty() && o.unset.is_empty());
+        assert!(!o.yaw_only && !o.collection_instance);
+        let o: ObjectArgs =
+            serde_json::from_value(serde_json::json!({"action": "custom_props"})).unwrap();
+        assert_eq!(o.action, ObjectAction::CustomProps);
+
+        let m: ModifierArgs =
+            serde_json::from_value(serde_json::json!({"action": "list"})).unwrap();
+        assert!(m.objects.is_empty() && m.viewport.is_none() && m.render.is_none());
+        assert!(!Op::Modifier(m).mutates());
+        let m: ModifierArgs =
+            serde_json::from_value(serde_json::json!({"objects": ["A"], "type": "BEVEL"})).unwrap();
+        assert_eq!(m.action, ModifierAction::Add);
+        assert!(Op::Modifier(m).mutates());
+    }
 }
