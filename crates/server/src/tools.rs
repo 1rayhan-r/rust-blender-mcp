@@ -673,7 +673,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Set up a scene for a good render in one call: a camera that frames the targets, studio or sun lighting sized to them, a world colour, a ground plane or shadow catcher, and engine, samples and resolution. Everything it makes is named Stage_* and replaced when called again."
+        description = "Set up a scene for a good render in one call: a camera that frames the targets (with optional 2-point architectural perspective, clip, lens shift and depth of field), studio or sun lighting sized to them, a world colour or local HDRI with rotation, a ground plane or shadow catcher, colour management (view transform, exposure, look), and engine, samples and resolution. Everything it makes is named Stage_* and replaced when called again."
     )]
     async fn stage(
         &self,
