@@ -654,7 +654,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Objects without a script: create primitives, lights, cameras, empties, text, curves from points and collection instances; transform (yaw_only keeps objects upright); duplicate; delete; parent; join; apply transforms; move the origin; move to a collection; select; show or hide; rename; convert to mesh; drop onto the surface below; set or remove custom properties. shared_policy decides what apply, origin, convert and join do to data shared with other objects. Takes names or globs. One undo step."
+        description = "Objects without a script: create primitives, lights, cameras, empties, text, curves from points and collection instances; transform (yaw_only keeps objects upright); duplicate; delete; parent; join; apply transforms; move the origin; move to a collection; select; show or hide; rename; convert to mesh; drop onto the surface below; drape onto chosen surface objects (rigidly by origin or lowest point, optionally tilted to the surface normal, or vertex by vertex); set or remove custom properties. shared_policy decides what apply, origin, convert and join do to data shared with other objects. Takes names or globs. One undo step."
     )]
     async fn object(
         &self,
@@ -739,7 +739,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Spatial facts in world space with modifiers applied: bounding boxes, distance and closest points between two objects, ray casts (with hit material), intersecting object pairs, mesh islands, nearest surface points, and camera pixel picking (image [x, y] -> object/face/material). Use it to place things precisely and inspect renders.",
+        description = "Spatial facts in world space with modifiers applied: bounding boxes, distance and closest points between two objects, ray casts (one or a batch, with hit material), intersecting object pairs, mesh islands, nearest surface points, camera pixel picking (image [x, y] -> object/face/material), a height grid sampled over a surface, a plane section through meshes, and a placement audit (ground gap, tilt, no-go overlap). Use it to place things precisely, inspect renders and find floating or interpenetrating parts. Results also come back as structured data.",
         annotations(read_only_hint = true)
     )]
     async fn measure(
@@ -1089,5 +1089,26 @@ impl ServerHandler for BlenderServer {
             }
         };
         Ok(ReadResourceResult::new(vec![ResourceContents::text(text, request.uri)]).into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reply_data_becomes_structured_content() {
+        let result = reply_to_result(Reply {
+            text: "1 ray(s): 1 hit, 0 missed.".into(),
+            data: Some(json!({"hits": 1})),
+            ..Default::default()
+        });
+        assert_eq!(result.structured_content, Some(json!({"hits": 1})));
+        assert_eq!(result.content.len(), 1);
+        assert!(
+            reply_to_result(Reply::text("plain"))
+                .structured_content
+                .is_none()
+        );
     }
 }
