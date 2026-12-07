@@ -2,18 +2,39 @@
 
 ## Unreleased
 
-- New `batch` tool: up to 200 calls of the scene tools in one round trip. Every step is parsed and checked (read-only mode, exec policy, script syntax) before any runs. Atomic by default: one undo step, rolled back as a whole if a step fails, with the rollback verified against a scene snapshot. `atomic=false` runs each step as its own call; `dry_run` only validates. Replies carry per-step results as structured content.
-- Scene revision: a counter that goes up with every change made through the bridge and with every file opened or started. `scene` and `file` show it; `batch` takes `expected_revision` and refuses to run on a scene that changed since.
-- Tool replies forward their structured data as MCP structured content.
-- `session` list, use and launch show the bridge version, interactive or headless mode, the bridge's capabilities and the server's exec policy, as text and structured content.
-- `look` has diagnostic shadings: `clay`, `face_orientation` (front blue, back red), `material_id` (a flat colour per material, with the legend in the structured result) and `uv_checker` (a UV grid, naming meshes without UVs). `wireframe` now also works through the scene camera. Every temporary material, image and setting is removed or restored after the capture.
-- `look labels=true` marks each target's centre and name on the picture and returns the 2D positions per view. `crop` zooms into part of the frame at full detail without moving the camera. `clip` overrides the camera's clipping range for one look.
-- `look view=compare` shows two images side by side with an amplified difference heatmap and returns MAE, RMSE, max_diff and the share of changed pixels.
-- `scene` manages view layers with `view_layer_action`: list them with their material override and per-collection exclude, holdout and indirect-only flags; create, activate or delete one; set a material override or collection flags. Only `list` is read-only.
-- `stage` saves named viewpoints in the .blend with `viewpoint_action`: the scene camera's pose, lens, sensor, shift, clipping, depth of field, render resolution and colour management. `load` restores all of them in one call. `list` and `delete` manage them.
-- `file` takes `atomic=true` on `save_as` and `save_copy`. The file is written to a temporary path, checked for a .blend header and a non-zero size, and renamed into place. A failed save leaves an existing file untouched.
-- `file action=validate` reports a .blend's size, header and SHA-256 without changing anything. With `cold_reopen=true` it opens the file in a separate factory-default background Blender, with auto-run scripts off. It then reports object counts, the active camera, the render engine and missing images.
-- Structured data from the bridge is returned to MCP clients as `structuredContent` by every tool.
+### Breaking
+
+- 27 tools became 21. `docs` and `mesh_get` are `inspect` actions (`action=docs`, `action=mesh`); `check` is a `measure` action (`action=check`); `export` and `import` are `file` actions; `mesh_set` is `mesh_edit` with `op=set_geometry` (the object is `objects[0]`). Batch steps that still name the old tools keep working. Clients, prompts and allowlists that name the old tools must be updated.
+- `exec` counts as a changing call whatever its `read_only` flag says: a `--read-only` server refuses it. The flag only skips the undo step and the diff; it never limited what a script could do.
+- `object action=parent` without `parent` is an error; give `""` or `"none"` to clear a parent.
+- `render action=image` only serves a job that succeeded, and `render start` and `assets import` refuse to run over `--connect`, where the server and Blender do not share a disk.
+
+### New
+
+- `batch`: up to 200 calls of the scene tools in one round trip. Every step is parsed and checked (read-only mode, exec policy, script syntax) before any runs. Atomic by default: one undo step, rolled back as a whole if a step fails, with `dry_run` and `expected_revision` (a scene revision counter that `scene` and `file` report).
+- `look`: diagnostic shadings (`clay`, `face_orientation`, `material_id`, `uv_checker`), `labels`, `crop`, `clip`, and `view=compare` for the difference between two images.
+- `render action=start|status|cancel|image`: background renders from a checkpoint, with a cropped preview of the result.
+- `measure`: batched ray casts with hit material, `islands`, `nearest`, `camera_pick`, `surface_sample`, `section` and a `placement` audit. `measure action=check` has a `scene` profile: missing assets and libraries, colour spaces, visibility mismatches, orphans.
+- `object`: `scatter` (seeded, reproducible copies over surfaces, avoiding exclusion footprints), `drape`, custom properties, `shared_policy` for shared mesh data, `yaw_only`, curves from points, granular visibility and collections. `modifier list` shows Geometry Nodes inputs by name.
+- `material` patches safely, maps textures, replaces and lists textures; `uv` adds planar, transform, transfer and audit. `mesh_edit` works on parts of a mesh (extrude, inset, bevel, sharp, material by face), keeps custom normals and separates meshes.
+- `stage`: local HDRI, two-point perspective, depth of field, clip, shift and colour management; named viewpoints saved in the .blend.
+- `scene` manages view layers. `file`: `deps`, `relink`, `purge`, `validate` (header, size, SHA-256 and an optional cold reopen in a fresh Blender), atomic saves and verified checkpoints. `file action=export` can read the written file back (`verify_reimport`) and returns a receipt with size and SHA-256; `action=import` appends or links chosen objects and collections from a .blend.
+- Remote bridge: start Blender with `BMCP_TCP_LISTEN` and connect with `--connect host:port --token ...` (or `BMCP_CONNECT`, `BMCP_TOKEN`). `--tcp-listen` makes the Blenders the server launches listen too.
+- `session launch` takes `factory_startup`; `session list` shows the bridge version, mode, capabilities and exec policy. Tool replies carry structured content.
+
+### Faster
+
+- Mutating calls in large scenes: the scene snapshot tracks full detail up to 2000 objects and names, types, transforms and visibility up to 20000 (18 ms instead of 37 ms at 5000 objects).
+- Tool schemas are 17% smaller (variant docs folded into one enum, no `default: null`, numeric formats or nullable types) and the server speaks for 21 tools instead of 27.
+
+### Fixed
+
+- TCP bridge: a peer that has not sent the token can send at most 64 KiB, must finish the handshake in 10 s, takes one of 32 handshake slots, and learns nothing about the Blender on a wrong token. Replies to a peer that stops reading time out after 30 s instead of freezing Blender. A reply over the size limit comes back as an error instead of dropping the connection.
+- Guarded exec refuses `operator.attrgetter`, numpy file readers, `ctypeslib`, class-pattern attribute reads and `bpy.ops` file saves, and `os.path` offers only string functions. It limits what a script can be talked into; it is not a sandbox.
+- A panic inside a change now rolls it back like any other failure. The instance file that holds the token is private to the user on Unix. The bridge only runs blocking renders; `nodes get` no longer turns node use on.
+- Background renders: a checkpoint is deleted when the worker cannot start, output is always PNG, an animation reports its first frame, and a failed job no longer shows an older image. `preview_size=0` returns text only.
+- A material slot index out of range, a remesh on a scaled object, a bevel with absurd segments and an unusable bake output are refused or corrected before they hang Blender. Linked duplicates are edited once, `animate clear` removes data animation, and a fake user no longer makes data look shared.
+- `export` and `mesh_edit` descriptions match what they do.
 
 ## 0.2.3
 

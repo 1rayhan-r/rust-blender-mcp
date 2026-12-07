@@ -52,3 +52,14 @@ jobs:
           target/release/rust-blender-mcp install --zip "$RUNNER_TEMP/rust-blender-mcp.zip"
           "$BLENDER_PATH" --command extension validate "$RUNNER_TEMP/rust-blender-mcp.zip"
           cargo test --release -p rust-blender-mcp --test e2e --locked -- --ignored --nocapture
+
+  # What the release would publish has to at least package: the proto crate
+  # builds from its own tarball, and the npm launcher and publisher parse.
+  packaging:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo package -p rust-blender-mcp-proto --locked
+      - run: node --check npm/rust-blender-mcp/bin/rust-blender-mcp.js && node --check npm/publish.mjs

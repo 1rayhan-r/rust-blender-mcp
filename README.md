@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache-2.0">
 </p>
 
-- **26 typed tools** for modelling, materials, UVs, baking, animation, rendering and export, so the model rarely has to write Python.
+- **21 typed tools** for modelling, materials, UVs, baking, animation, rendering and export, so the model rarely has to write Python. `batch` runs up to 200 of them in one round trip, all or nothing.
 - **Every change is a transaction**: one undo step, a diff of the scene in the reply, and a rollback if it fails.
 - **It can see**: one image with labelled angles, the camera, the viewport, wireframe, clay, face orientation, material or UV diagnostics, a zoomed crop, a texture, or a difference between two images.
 - **Safe by default**: Python runs under a guarded policy, or not at all with `--exec off`.
@@ -48,12 +48,12 @@ the bridge status, connected clients, and Blender PID.
 
 | | |
 |---|---|
-| See | `scene` `inspect` `look` `measure` `check` `docs` |
-| Build | `object` `modifier` `mesh_edit` `mesh_get` `mesh_set` `set` |
+| See | `scene` `inspect` (datablocks, the Blender API, mesh data) `look` `measure` (distances, rays, sections and mesh checks) |
+| Build | `object` `modifier` `mesh_edit` (and raw geometry) `set` |
 | Shade | `material` `nodes` `uv` `bake` `assets` (Poly Haven) |
 | Animate and render | `animate` `stage` `render` |
-| Files | `export` `import` `file` `undo` `session` |
-| Anything else | `exec` (Python, as a transaction) |
+| Files and sessions | `file` (open, save, export, import, validate) `undo` `session` |
+| Anything else | `exec` (Python, as a transaction) `batch` (many calls, one undo step) |
 
 Also four prompts (`game_asset`, `product_render`, `print_ready`, `review_scene`) and three resources (`blender://scene`, `blender://file`, `blender://instances`).
 
@@ -65,6 +65,7 @@ Also four prompts (`game_asset`, `product_render`, `print_ready`, `review_scene`
 | `--read-only` | `BMCP_READ_ONLY` | Refuse anything that changes the scene or writes files |
 | `--blender <path>` | `BLENDER_PATH` | Blender executable to use |
 | `--pid <n>` | | Talk only to this Blender process |
+| `--factory-startup` | `BMCP_FACTORY_STARTUP` | Start the Blenders this server launches without user add-ons or startup file |
 | `--connect <host:port>` | `BMCP_CONNECT` | Talk to a remote bridge over TCP instead of local instances |
 | `--token <token>` | `BMCP_TOKEN` | Token of that remote bridge (the `token` field of its instance file) |
 | `--tcp-listen <host:port>` | `BMCP_TCP_LISTEN` | Make launched Blenders also listen on TCP (port 0 picks a free one) |
@@ -85,6 +86,16 @@ cargo build --release
 cargo test
 cargo test --release -p rust-blender-mcp --test e2e -- --ignored   # needs Blender
 ```
+
+## Star history
+
+<a href="https://star-history.com/#EL4CTEO/rust-blender-mcp&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=EL4CTEO/rust-blender-mcp&type=Date&theme=dark">
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=EL4CTEO/rust-blender-mcp&type=Date">
+    <img alt="Star history chart" src="https://api.star-history.com/svg?repos=EL4CTEO/rust-blender-mcp&type=Date" width="600">
+  </picture>
+</a>
 
 ## License
 
