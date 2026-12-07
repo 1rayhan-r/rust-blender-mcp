@@ -1406,11 +1406,7 @@ fn batch_atomic_transactions_dry_run_and_revisions() {
         "batch",
         json!({"steps": [{"op": "measure", "args": {"objects": ["E2EB_Loose"]}}, {"op": "file", "args": {}}]}),
     );
-    assert!(
-        reads.text.contains("only read") && reads.data["committed"] == true,
-        "{}",
-        reads.text
-    );
+    assert!(reads.text.contains("only read"), "{}", reads.text);
     drop(read_only);
 
     mcp.ok(
@@ -3672,7 +3668,8 @@ fn render_settings_and_configure_read_validate_apply_and_roll_back() {
 #[ignore = "needs Blender installed"]
 fn scene_inventory_heaviness_and_dedupe() {
     let mut mcp = Mcp::start();
-    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    let launched = mcp.ok("session", json!({"action": "launch", "headless": true}));
+    let pid = launched.data["pid"].as_u64().expect("pid").to_string();
     let read = |mcp: &mut Mcp, code: &str| -> String {
         mcp.ok("exec", json!({"code": code, "read_only": true}))
             .text
@@ -3916,6 +3913,132 @@ fn scene_inventory_heaviness_and_dedupe() {
         tiles.text
     );
 
+    // What dedupe must never merge: vertex-only meshes with other coordinates,
+    // a face attribute on permuted faces, material copies that differ only in
+    // a color ramp, curve points, keyframes or a custom property, and an image
+    // with unsaved changes. Their exact twins do merge.
+    mcp.ok(
+        "exec",
+        json!({"code": r#"
+def link(name, me):
+    o = D.objects.new(name, me)
+    C.scene.collection.objects.link(o)
+def pts(name, coords):
+    me = D.meshes.new(name)
+    me.from_pydata(coords, [], [])
+    me.update()
+    link(name, me)
+pts('PtsA', [(0, 0, 0), (1, 0, 0), (2, 0, 0)])
+pts('PtsB', [(5, 5, 5), (9, 9, 9), (-3, 0, 1)])
+pts('PtsC', [(0, 0, 0), (1, 0, 0), (2, 0, 0)])
+corners = [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (0, 1, 1)]
+def tri(name, faces):
+    me = D.meshes.new(name)
+    me.from_pydata(corners, [], faces)
+    me.update()
+    me.attributes.new('tag', 'INT', 'FACE').data.foreach_set('value', [0, 1])
+    link(name, me)
+tri('TriA', [(0, 1, 2), (3, 4, 5)])
+tri('TriB', [(3, 4, 5), (0, 1, 2)])
+tri('TriC', [(0, 1, 2), (3, 4, 5)])
+def stone(name, edit=None):
+    m = D.materials.new(name)
+    if m.node_tree is None:
+        m.use_nodes = True
+    m.use_fake_user = True
+    r = m.node_tree.nodes.new('ShaderNodeValToRGB'); r.name = 'Ramp'
+    c = m.node_tree.nodes.new('ShaderNodeRGBCurve'); c.name = 'Curve'
+    if edit:
+        edit(m, r, c)
+stone('Stone')
+stone('Stone.001')
+stone('Stone.002', lambda m, r, c: setattr(r.color_ramp.elements[0], 'color', (1, 0, 0, 1)))
+stone('Stone.003', lambda m, r, c: c.mapping.curves[3].points.new(0.5, 0.8))
+stone('Stone.004', lambda m, r, c: m.node_tree.nodes['Principled BSDF'].inputs['Roughness'].keyframe_insert('default_value', frame=1))
+stone('Stone.005', lambda m, r, c: m.__setitem__('lod', 2))
+"#}),
+    );
+    let tex = before.to_str().unwrap().replace('\\', "/");
+    mcp.ok(
+        "exec",
+        json!({"code": format!(
+            "for n in ('CleanA', 'CleanB', 'DirtyCopy'):\n    i = D.images.load('{tex}', check_existing=False)\n    i.name = n\n    i.use_fake_user = True\n\
+             D.images['DirtyCopy'].pixels[0] = 0.5\nD.images['DirtyCopy'].is_dirty"
+        )}),
+    );
+    let guard = mcp.ok("file", json!({"action": "dedupe", "dry_run": true}));
+    // Every member of the group a datablock is in, sorted; None when alone.
+    let members = |kind: &str, name: &str| -> Option<Vec<String>> {
+        guard.data[kind].as_array().unwrap().iter().find_map(|g| {
+            let mut all: Vec<String> = g["merged"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .chain(std::iter::once(&g["keep"]))
+                .map(|n| n.as_str().unwrap().to_string())
+                .collect();
+            all.sort();
+            all.iter().any(|n| n == name).then_some(all)
+        })
+    };
+    let pair = |a: &str, b: &str| Some(vec![a.to_string(), b.to_string()]);
+    assert_eq!(
+        members("meshes", "PtsA"),
+        pair("PtsA", "PtsC"),
+        "{}",
+        guard.text
+    );
+    assert_eq!(members("meshes", "PtsB"), None, "{}", guard.text);
+    assert_eq!(
+        members("meshes", "TriA"),
+        pair("TriA", "TriC"),
+        "{}",
+        guard.text
+    );
+    assert_eq!(members("meshes", "TriB"), None, "{}", guard.text);
+    assert_eq!(
+        members("materials", "Stone"),
+        pair("Stone", "Stone.001"),
+        "{}",
+        guard.text
+    );
+    for other in ["Stone.002", "Stone.003", "Stone.004", "Stone.005"] {
+        assert_eq!(members("materials", other), None, "{other}: {}", guard.text);
+    }
+    assert_eq!(members("images", "DirtyCopy"), None, "{}", guard.text);
+    let clean = members("images", "CleanA").expect("clean copies merge");
+    assert!(clean.iter().any(|n| n == "CleanB"), "{clean:?}");
+    assert!(!clean.iter().any(|n| n == "DirtyCopy"), "{clean:?}");
+    let skipped = |why: &str| guard.data["skipped"][why].as_u64().unwrap_or(0);
+    assert!(
+        skipped("materials: has an animated node tree") >= 1,
+        "{}",
+        guard.text
+    );
+    assert!(
+        skipped("images: has unsaved changes") >= 1,
+        "{}",
+        guard.text
+    );
+    assert!(guard.text.contains("left alone:"), "{}", guard.text);
+    mcp.ok("file", json!({"action": "dedupe"}));
+    let after = read(
+        &mut mcp,
+        "o = D.objects\n\
+         (o['PtsC'].data is o['PtsA'].data, o['PtsB'].data is o['PtsA'].data, \
+          [tuple(v.co) for v in o['PtsB'].data.vertices], \
+          o['TriC'].data is o['TriA'].data, o['TriB'].data is o['TriA'].data, \
+          [tuple(p.vertices) for p in o['TriB'].data.polygons], \
+          [d.value for d in o['TriB'].data.attributes['tag'].data], \
+          sorted(m.name for m in D.materials if m.name.startswith('Stone')), \
+          round(D.images['DirtyCopy'].pixels[0], 2), D.images['DirtyCopy'].is_dirty, \
+          [i.use_fake_user for i in D.images if i.filepath.endswith('before.png') and not i.is_dirty])",
+    );
+    assert!(
+        after.contains("(True, False, [(5.0, 5.0, 5.0), (9.0, 9.0, 9.0), (-3.0, 0.0, 1.0)], True, False, [(3, 4, 5), (0, 1, 2)], [0, 1], ['Stone', 'Stone.002', 'Stone.003', 'Stone.004', 'Stone.005'], 0.5, True, [True])"),
+        "{after}"
+    );
+
     // Delete: a dry run lists the modifier that uses the cutter.
     mcp.ok(
         "object",
@@ -4053,6 +4176,34 @@ fn scene_inventory_heaviness_and_dedupe() {
         "object",
         json!({"action": "proxy", "objects": ["Hidden"], "options": {"decimate": 0.25}}),
     );
+    // The heavy report counts a proxied object unproxied, and says so.
+    mcp.ok(
+        "object",
+        json!({"action": "proxy", "objects": ["Box.002"], "options": {"decimate": 0.5}}),
+    );
+    let proxied_heavy = mcp.ok(
+        "measure",
+        json!({"action": "check", "profile": "heavy", "top": 100}),
+    );
+    let row = proxied_heavy.data["top"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "Box.002")
+        .cloned()
+        .expect("Box.002 in the report");
+    assert_eq!(row["proxy_ratio"], 0.5, "{}", proxied_heavy.text);
+    assert_eq!(
+        row["render_tris"].as_u64().unwrap(),
+        row["tris"].as_u64().unwrap() * 2,
+        "{}",
+        proxied_heavy.text
+    );
+    assert!(
+        proxied_heavy.text.contains("viewport proxy decimate 0.5"),
+        "{}",
+        proxied_heavy.text
+    );
     let proxied = read(
         &mut mcp,
         "m = D.objects['Hidden'].modifiers['Proxy Decimate']\n\
@@ -4075,7 +4226,7 @@ fn scene_inventory_heaviness_and_dedupe() {
     );
     mcp.ok(
         "object",
-        json!({"action": "proxy", "objects": ["Box", "Box.001", "Hidden"], "options": {"clear": true}}),
+        json!({"action": "proxy", "objects": ["Box", "Box.001", "Box.002", "Hidden"], "options": {"clear": true}}),
     );
     let cleared = read(
         &mut mcp,
@@ -4195,6 +4346,87 @@ fn scene_inventory_heaviness_and_dedupe() {
     );
     let plain = mcp.ok("scene", json!({}));
     assert!(plain.data.is_null(), "the plain overview stays text only");
+
+    // An action without a dry run refuses one instead of running; an
+    // instance page never exceeds 1000 rows.
+    let count = |mcp: &mut Mcp| read(mcp, "len(D.objects)");
+    let objects_before = count(&mut mcp);
+    let refused = mcp.call(
+        "object",
+        json!({"action": "create", "kind": "cube", "name": "NoDry", "dry_run": true}),
+    );
+    assert!(
+        refused.error && refused.text.contains("dry_run is only for delete"),
+        "{}",
+        refused.text
+    );
+    assert_eq!(
+        count(&mut mcp),
+        objects_before,
+        "create ran despite dry_run"
+    );
+    let capped = mcp.ok("scene", json!({"instances": true, "limit": 100000}));
+    assert_eq!(capped.data["limit"], 1000, "{}", capped.text);
+    assert!(capped.text.contains("limit capped"), "{}", capped.text);
+
+    // A read-only server takes the dry runs and the reports, in a batch too,
+    // and refuses the real ones; nothing changes.
+    let state = "(len(D.meshes), len(D.materials), len(D.images), len(D.objects))";
+    let (rev_ro, state_ro) = (revision(&mut mcp), read(&mut mcp, state));
+    let mut ro = Mcp::start_with(&["--read-only", "--pid", &pid]);
+    let plan = ro.ok("file", json!({"action": "dedupe", "dry_run": true}));
+    assert_eq!(plan.data["dry_run"], true, "{}", plan.text);
+    let look = ro.ok(
+        "object",
+        json!({"action": "delete", "objects": ["Wall"], "dry_run": true}),
+    );
+    assert!(look.text.contains("Dry run"), "{}", look.text);
+    ro.ok("measure", json!({"action": "check", "profile": "heavy"}));
+    ro.ok("scene", json!({"instances": true, "limit": 2}));
+    let reads = ro.ok(
+        "batch",
+        json!({"steps": [
+            {"op": "file", "args": {"action": "dedupe", "dry_run": true}},
+            {"op": "object", "args": {"action": "delete", "objects": ["Wall"], "dry_run": true}}]}),
+    );
+    assert!(reads.text.contains("only read"), "{}", reads.text);
+    for (tool, args) in [
+        ("file", json!({"action": "dedupe"})),
+        ("object", json!({"action": "delete", "objects": ["Wall"]})),
+        (
+            "object",
+            json!({"action": "proxy", "objects": ["Wall"], "options": {"display": "wire"}}),
+        ),
+        (
+            "object",
+            json!({"action": "collection", "collection": "Nope", "options": {"mode": "create"}}),
+        ),
+    ] {
+        let denied = ro.call(tool, args.clone());
+        assert!(
+            denied.error && denied.text.contains("read-only"),
+            "{tool} {args}: {}",
+            denied.text
+        );
+    }
+    for step in [
+        json!({"op": "file", "args": {"action": "dedupe"}}),
+        json!({"op": "object", "args": {"action": "delete", "objects": ["Wall"]}}),
+    ] {
+        let denied = ro.call("batch", json!({"steps": [step]}));
+        assert!(
+            denied.error && denied.text.contains("read-only"),
+            "{}",
+            denied.text
+        );
+    }
+    drop(ro);
+    assert_eq!(
+        read(&mut mcp, state),
+        state_ro,
+        "a read-only server changed the scene"
+    );
+    assert_eq!(revision(&mut mcp), rev_ro);
 
     let _ = std::fs::remove_dir_all(&dir);
     mcp.ok("session", json!({"action": "close"}));

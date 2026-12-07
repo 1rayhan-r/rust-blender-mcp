@@ -1,16 +1,5 @@
 # Changelog
 
-## Unreleased
-
-### New
-
-- `scene` has inventory columns: `matrix` (world matrix), `props` (custom properties), `light` (type, power in W or W/m² for suns, colour, temperature, size or angle), `cam` (type, lens and field of view or ortho scale, sensor, shift, clipping), `tris` (evaluated triangles) and `inst` (what the object instances and how many). They also come back as structured data. `instances=true` lists the evaluated instance occurrences instead (collection, Geometry Nodes, vertex/face and particle instances, nested ones flattened) with instancer, prototype, world matrix, instanced collection and persistent id, paged with `limit` and `offset`.
-- `measure action=check profile=heavy` reports what makes a scene heavy to render: the top objects by evaluated triangles including the instances they place, totals, texture memory per image, identical meshes that are not shared (with the memory dedupe recovers), duplicate images and material copies, coincident duplicate objects, render subdivision above `max_subdiv`, heavy objects hidden in the viewport that still render, render-only modifiers, and an estimated render memory. Text and structured data.
-- `file action=dedupe` merges identical datablocks into one shared datablock and remaps their users: meshes with the same geometry, UVs, normals, smoothing, attributes and material slots (independent of vertex order); images of the same file or packed data with the same colour space; and numbered material copies (`Wood.001`) whose settings and node tree match the original. It reports what merges and the memory saved; `dry_run=true` only plans, `kinds` limits it to meshes, images or materials. One undo step.
-- `object action=delete` takes `dry_run` (list what would go and every reference to it: children, modifiers, Geometry Nodes inputs, constraints, instanced collections, drivers, scene cameras, depth-of-field focus, particles, curve bevel/taper), `include_children`, and `mode=unlink` to take objects out of every collection while keeping them and their data, so references stay valid. A real delete reports the references it cleared.
-- `object action=proxy` makes objects light in the viewport only: `options.display` (bounds or wire) or `options.decimate` (a viewport-only Decimate modifier); `options.clear=true` restores them.
-- `object action=collection` has the modes `create` (under `parent`), `rename`, `reparent` and `flags`; `options.hide_render`, `hide_viewport` and `hide_select` set the collection's flags with any mode.
-
 ## 0.3.0
 
 ### Breaking
@@ -33,6 +22,12 @@
 - `scene` manages view layers. `file`: `deps`, `relink`, `purge`, `validate` (header, size, SHA-256 and an optional cold reopen in a fresh Blender), atomic saves and verified checkpoints. `file action=export` can read the written file back (`verify_reimport`) and returns a receipt with size and SHA-256; `action=import` appends or links chosen objects and collections from a .blend.
 - Remote bridge: start Blender with `BMCP_TCP_LISTEN` and connect with `--connect host:port --token ...` (or `BMCP_CONNECT`, `BMCP_TOKEN`). `--tcp-listen` makes the Blenders the server launches listen too.
 - `session launch` takes `factory_startup`; `session list` shows the bridge version, mode, capabilities and exec policy. Tool replies carry structured content.
+- `scene` inventory columns `matrix`, `props`, `light`, `cam`, `tris` and `inst`, also as structured data; `instances=true` lists the evaluated instances (collection, Geometry Nodes, vertex/face, particle) with instancer, prototype and world matrix, paged with `limit` (at most 1000) and `offset`.
+- `measure action=check profile=heavy`: top objects by evaluated triangles including instances, texture memory per image, identical meshes, images and materials that are not shared (and the memory dedupe recovers), coincident objects, render subdivision above `max_subdiv`, heavy objects hidden in the viewport that still render, render-only modifiers, estimated render memory. Objects under a viewport proxy count unproxied.
+- `file action=dedupe` merges datablocks proven identical: meshes equal in every element, in order, attribute, UV map and setting, checked byte for byte; images of the same file or equal packed data; numbered material copies (`Wood.001`) with the same whole node tree, color ramp stops and curve points included. It skips and reports what it cannot prove safe (shape keys, sculpt data, animation, vertex groups, vertex parents, Hook/Build/Explode/particle users, library links, unsaved images, animated materials). `dry_run=true` only plans; `kinds` limits it. One undo step.
+- `object action=delete`: `dry_run` lists what would go and every reference to it, `include_children`, and `mode=unlink` (leaves children where they are) keeps objects and their data so references stay valid. A real delete reports the references it cleared.
+- `object action=proxy`: `options.display` (bounds or wire) or `options.decimate` (viewport-only Decimate, which also shows in export, measure and triangle counts); `options.clear=true` restores.
+- `object action=collection` modes `create` (under `parent`), `rename`, `reparent` and `flags`.
 
 ### Faster
 

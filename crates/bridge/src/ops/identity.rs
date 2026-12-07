@@ -84,7 +84,21 @@ fn exact_in(v: &Obj<'_>, depth: u8) -> String {
     }
 }
 
-/// Custom properties of a struct or datablock, sorted by name.
+/// True for a pointer to an add-on property group. Their values live in the
+/// custom properties (compared there), and reading one through RNA creates it.
+fn is_property_group(prop: &Obj<'_>) -> bool {
+    let mut ty = prop.opt("fixed_type").ok().flatten();
+    while let Some(t) = ty {
+        if t.string("identifier").is_ok_and(|i| i == "PropertyGroup") {
+            return true;
+        }
+        ty = t.opt("base").ok().flatten();
+    }
+    false
+}
+
+/// Custom properties of a struct or datablock, sorted by name; empty groups
+/// (what merely looking at an add-on's settings leaves behind) do not count.
 pub fn idprops(s: &Obj<'_>, prefix: &str, out: &mut Vec<String>) {
     let Ok(keys) = s.call_method0("keys").and_then(|k| k.each()) else {
         return;
@@ -93,7 +107,10 @@ pub fn idprops(s: &Obj<'_>, prefix: &str, out: &mut Vec<String>) {
     names.sort();
     for k in names {
         if let Ok(v) = s.get_item(&k) {
-            out.push(format!("{prefix}prop[{k}]={}", exact(&v)));
+            let value = exact(&v);
+            if value != "{}" {
+                out.push(format!("{prefix}prop[{k}]={value}"));
+            }
         }
     }
 }
@@ -224,6 +241,9 @@ pub fn rna_lines(
                     )?;
                 }
             }
+            continue;
+        }
+        if kind == "POINTER" && is_property_group(&prop) {
             continue;
         }
         let Ok(v) = s.getattr(id.as_str()) else {
@@ -430,7 +450,7 @@ pub fn image_key(py: Python<'_>, img: &Obj<'_>) -> PyResult<ImageKey> {
 }
 
 /// Attributes the identity reads in its own way, or that are only selection
-/// state.
+/// state (per UV map before 5.0: `.vs.` and `.es.` prefixes).
 const OWN_ATTRIBUTES: &[&str] = &[
     "position",
     "material_index",
@@ -557,7 +577,11 @@ pub fn mesh_print(mesh: &Obj<'_>) -> PyResult<Result<MeshPrint, String>> {
     let mut named: Vec<(String, Obj<'_>)> = Vec::new();
     for attr in mesh.g("attributes")?.each()? {
         let name = attr.string("name")?;
-        if OWN_ATTRIBUTES.contains(&name.as_str()) || uv_names.contains(&name) {
+        if OWN_ATTRIBUTES.contains(&name.as_str())
+            || uv_names.contains(&name)
+            || name.starts_with(".vs.")
+            || name.starts_with(".es.")
+        {
             continue;
         }
         named.push((name, attr));
