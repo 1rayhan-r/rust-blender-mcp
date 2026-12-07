@@ -542,6 +542,8 @@ impl BlenderServer {
                 let kind = args.kind.unwrap_or(AssetKind::Texture);
                 let query = args.query.unwrap_or_default();
                 let limit = args.limit.unwrap_or(20).clamp(1, 100);
+                // Nothing goes to Blender: later calls need not wait for the web.
+                crate::order::let_next_go();
                 let found =
                     tokio::task::spawn_blocking(move || assets::search(kind, &query, limit))
                         .await
@@ -947,14 +949,15 @@ impl ServerHandler for BlenderServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        context: RequestContext<RoleServer>,
+        mut context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let cancelled = context.ct.clone();
+        let turn = context.extensions.remove::<Arc<crate::order::Turn>>();
         let call = ToolCallContext::new(self, request, context);
         tokio::select! {
             biased;
             _ = cancelled.cancelled() => Ok(error_result("Request cancelled.").into()),
-            reply = self.tool_router.call(call) => reply,
+            reply = crate::order::in_turn(turn, self.tool_router.call(call)) => reply,
         }
     }
 

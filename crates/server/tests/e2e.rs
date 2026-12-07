@@ -3476,9 +3476,8 @@ fn every_action_with_missing_or_hostile_arguments_fails_cleanly() {
 }
 
 /// Many calls sent without waiting for answers: each reply carries the id of
-/// its own request, and every call runs exactly once, one at a time in
-/// Blender. The order between requests in flight is not promised (MCP leaves
-/// it open), so the test does not look at it.
+/// its own request, nothing is lost or run twice, and they run one at a time
+/// in Blender in the order they arrived.
 #[test]
 #[ignore = "needs Blender installed"]
 fn pipelined_requests_are_all_answered_in_order() {
@@ -3519,7 +3518,7 @@ fn pipelined_requests_are_all_answered_in_order() {
         json!({"code": "D.scenes[0]['seq']", "read_only": true}),
     );
     // The reply reads `=> '0,2,4,'`: the stamps are the quoted part.
-    let mut stamped: Vec<u32> = order
+    let stamped: Vec<u32> = order
         .text
         .split('\'')
         .nth(1)
@@ -3528,7 +3527,6 @@ fn pipelined_requests_are_all_answered_in_order() {
         .filter(|part| !part.is_empty())
         .map(|part| part.parse().expect("a stamp"))
         .collect();
-    stamped.sort_unstable();
     let expected: Vec<u32> = (0..40).step_by(2).collect();
     assert_eq!(stamped, expected, "{}", order.text);
 }

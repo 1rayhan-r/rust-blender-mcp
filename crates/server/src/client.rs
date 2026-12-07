@@ -267,6 +267,8 @@ impl Client {
             CallError::Failed(Failure::new(bmcp_proto::FailKind::Invalid, e.to_string()))
         })?;
         let write = self.write.clone().lock_owned().await;
+        // Writers queue fairly: from here on, later calls stay behind this one.
+        crate::order::let_next_go();
         let (done, wait) = oneshot::channel();
         {
             let mut pending = self.pending.lock().unwrap();

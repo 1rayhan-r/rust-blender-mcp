@@ -2,6 +2,7 @@ mod assets;
 mod client;
 mod images;
 mod jobs;
+mod order;
 mod schema;
 mod sessions;
 mod setup;
@@ -121,7 +122,7 @@ async fn main() -> anyhow::Result<()> {
     match cli.command.unwrap_or(Command::Serve) {
         Command::Serve => {
             let service = tools::BlenderServer::new(sessions)
-                .serve(rmcp::transport::stdio())
+                .serve(order::stamped(rmcp::transport::stdio()))
                 .await?;
             service.waiting().await?;
         }
