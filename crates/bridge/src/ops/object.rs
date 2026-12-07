@@ -367,6 +367,7 @@ fn create_curve(py: Python<'_>, a: &ObjectArgs) -> OpResult {
     let k = if uniform { world_scale[0].abs() } else { 1.0 };
     let mut lengths = Vec::new();
     let mut parts = Vec::new();
+    let mut approximate = false;
     for (i, (sp, s)) in curve
         .g("splines")?
         .each()?
@@ -374,7 +375,9 @@ fn create_curve(py: Python<'_>, a: &ObjectArgs) -> OpResult {
         .zip(&spec.splines)
         .enumerate()
     {
-        let length = sp.call_method0("calc_length")?.extract::<f64>()? * k;
+        let (local, approx) = spline_length(sp)?;
+        approximate |= approx;
+        let length = local * k;
         lengths.push(json!({
             "index": i,
             "type": s.kind,
@@ -417,6 +420,9 @@ fn create_curve(py: Python<'_>, a: &ObjectArgs) -> OpResult {
     if !uniform {
         text.push_str(". Lengths are in local units: the object is scaled unevenly");
     }
+    if approximate {
+        text.push_str(". Lengths are approximate: this Blender cannot measure a spline");
+    }
     if users > 1 {
         text.push_str(&format!(". {users} objects share this curve data"));
     }
@@ -428,8 +434,42 @@ fn create_curve(py: Python<'_>, a: &ObjectArgs) -> OpResult {
         "splines": lengths,
         "total_length": (total * 1e6).round() / 1e6,
         "length_units": if uniform { "world" } else { "local" },
+        "approximate": approximate,
     }));
     Ok(reply)
+}
+
+/// A spline's length in its own units, and whether it is approximate:
+/// Spline.calc_length where this Blender has it (it is missing from some
+/// releases), else measured from the points (a Bezier by sampling its
+/// segments, anything else along its control polygon).
+pub(crate) fn spline_length(sp: &Obj<'_>) -> PyResult<(f64, bool)> {
+    if let Ok(l) = sp
+        .call_method0("calc_length")
+        .and_then(|l| l.extract::<f64>())
+    {
+        return Ok((l, false));
+    }
+    let closed = sp.b("use_cyclic_u")?;
+    let vec3 = |p: &Obj<'_>, attr: &str| -> PyResult<curve_spec::P3> {
+        let v: Vec<f64> = p.g(attr)?.extract()?;
+        let at = |i: usize| v.get(i).copied().unwrap_or(0.0);
+        Ok([at(0), at(1), at(2)])
+    };
+    if sp.string("type")? == "BEZIER" {
+        let (mut co, mut left, mut right) = (Vec::new(), Vec::new(), Vec::new());
+        for p in sp.g("bezier_points")?.each()? {
+            co.push(vec3(&p, "co")?);
+            left.push(vec3(&p, "handle_left")?);
+            right.push(vec3(&p, "handle_right")?);
+        }
+        return Ok((curve_spec::bezier_length(&co, &left, &right, closed), true));
+    }
+    let mut co = Vec::new();
+    for p in sp.g("points")?.each()? {
+        co.push(vec3(&p, "co")?);
+    }
+    Ok((curve_spec::polyline_length(&co, closed), true))
 }
 
 /// Adds one spline to a curve datablock.
