@@ -7,7 +7,10 @@ use serde_json::{Map, Value};
 
 // One operation is decoded, run and dropped: boxing the larger argument
 // structs would only add an allocation.
-#[allow(clippy::large_enum_variant)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "decoded, run and dropped: boxing only adds an allocation"
+)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Op {
     Ping,

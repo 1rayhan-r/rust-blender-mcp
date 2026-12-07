@@ -43,6 +43,9 @@ pub fn raise_interrupt() {
     if tid == 0 {
         return;
     }
+    // SAFETY: the interpreter is attached for the whole closure. `tid` is the
+    // id of the Blender main thread and the exception is a static type object,
+    // which is what PyThreadState_SetAsyncExc expects; it only flags the thread.
     Python::attach(|_| unsafe {
         pyo3::ffi::PyThreadState_SetAsyncExc(
             tid as std::ffi::c_long,
@@ -55,6 +58,8 @@ pub fn raise_interrupt() {
 pub fn clear_interrupt(_py: Python<'_>) {
     let tid = MAIN_THREAD.load(Ordering::SeqCst);
     if tid != 0 {
+        // SAFETY: `_py` proves the GIL is held; a null exception clears the pending
+        // asynchronous exception of thread `tid`.
         unsafe {
             pyo3::ffi::PyThreadState_SetAsyncExc(tid as std::ffi::c_long, std::ptr::null_mut());
         }

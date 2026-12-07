@@ -108,7 +108,10 @@ pub struct InstanceFile {
 
 // One message is decoded, handled and dropped: boxing the request would only
 // add an allocation.
-#[allow(clippy::large_enum_variant)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "decoded, handled and dropped: boxing only adds an allocation"
+)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ClientMsg {
     Request {

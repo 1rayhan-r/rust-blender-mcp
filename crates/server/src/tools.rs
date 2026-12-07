@@ -175,13 +175,19 @@ impl BlenderServer {
 
     /// Runs one operation on the active instance. The error is the tool
     /// result to hand back as it is.
-    #[allow(clippy::result_large_err)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "the error is the finished tool result, returned as it is"
+    )]
     pub async fn call(&self, op: Op) -> Result<Reply, CallToolResult> {
         self.call_with(op, None).await
     }
 
     /// Like call, forwarding progress events from Blender to the sender.
-    #[allow(clippy::result_large_err)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "the error is the finished tool result, returned as it is"
+    )]
     pub async fn call_with(
         &self,
         op: Op,

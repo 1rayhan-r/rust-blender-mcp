@@ -164,10 +164,10 @@ impl Shared {
     }
 }
 
-pub fn random_hex(bytes: usize) -> String {
+pub fn random_hex(bytes: usize) -> io::Result<String> {
     let mut buf = vec![0u8; bytes];
-    getrandom::fill(&mut buf).expect("os rng");
-    buf.iter().map(|b| format!("{b:02x}")).collect()
+    getrandom::fill(&mut buf).map_err(|e| io::Error::other(format!("OS random source: {e}")))?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -234,14 +234,14 @@ fn wrap_tcp(stream: TcpStream) -> io::Result<Wire> {
 }
 
 pub fn start(blender_version: String, headless: bool) -> io::Result<Started> {
-    let pipe = format!("bmcp-{}-{}", std::process::id(), random_hex(6));
+    let pipe = format!("bmcp-{}-{}", std::process::id(), random_hex(6)?);
     let tcp = tcp_listener()?;
     let listener = ListenerOptions::new()
         .name(socket_name(&pipe)?)
         .create_sync()?;
     let (queue, rx) = crossbeam_channel::unbounded();
     let shared = Arc::new(Shared {
-        token: random_hex(32),
+        token: random_hex(32)?,
         pipe,
         tcp: match &tcp {
             Some(l) => Some(l.local_addr()?),
