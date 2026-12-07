@@ -23,11 +23,13 @@ pub mod stage;
 pub mod util;
 pub mod uv;
 
-use crate::error::{OpErr, OpResult};
+use crate::error::{OpErr, OpResult, invalid};
 use crate::px::{Px, bpy};
 use crate::transport::Job;
 use crate::{ctx, prof, runtime, snapshot};
-use bmcp_proto::{AnimateAction, NodesAction, Op, Reply};
+use bmcp_proto::{
+    AnimateAction, FileAction, InspectAction, MeasureAction, MeshEditOp, NodesAction, Op, Reply,
+};
 use pyo3::prelude::*;
 
 /// Turns a panic in an operation into an ordinary failure, so the caller still
@@ -109,9 +111,9 @@ pub fn run_op(py: Python<'_>, job: &Job, op: &Op) -> OpResult {
 /// those that only read or manage the undo history themselves.
 fn undo_label(op: &Op) -> Option<&'static str> {
     Some(match op {
-        Op::MeshSet(_) => "mesh_set",
         Op::Nodes(a) if matches!(a.action, NodesAction::Apply) => "nodes",
-        Op::Import(_) => "import",
+        Op::File(a) if a.action == FileAction::Import => "import",
+        Op::MeshEdit(a) if a.op == MeshEditOp::SetGeometry => "mesh_set",
         Op::Asset(_) => "asset",
         Op::Object(_) => "object",
         Op::Set(_) => "set",
@@ -135,16 +137,23 @@ pub fn run_body(py: Python<'_>, job: &Job, op: &Op) -> OpResult {
         Op::Exec(a) => exec::run(py, job, a),
         Op::Scene(a) if a.view_layer_action.is_none() => scene::run(py, a),
         Op::Scene(a) => scene::view_layers(py, a),
-        Op::Inspect(a) => inspect::run(py, a),
-        Op::Docs(a) => docs::run(py, a),
+        Op::Inspect(a) => match a.action {
+            InspectAction::Datablock if a.target.trim().is_empty() => Err(invalid(
+                "inspect needs target: \"kind:Name\" or a path under bpy.data",
+            )),
+            InspectAction::Datablock => inspect::run(py, a),
+            InspectAction::Docs if a.query.trim().is_empty() => Err(invalid(
+                "inspect docs needs query: an operator, a type, a member or search words",
+            )),
+            InspectAction::Docs => docs::run(py, &a.to_docs()),
+            InspectAction::Mesh if a.object.trim().is_empty() => {
+                Err(invalid("inspect mesh needs object: the mesh object's name"))
+            }
+            InspectAction::Mesh => mesh::get(py, &a.to_mesh_get()),
+        },
         Op::Look(a) => look::run(py, a),
         Op::Render(a) => render::run(py, job, a),
-        Op::MeshGet(a) => mesh::get(py, a),
-        Op::MeshSet(a) => mesh::set(py, a),
-        Op::Check(a) => check::run(py, a),
         Op::Nodes(a) => nodes::run(py, a),
-        Op::Export(a) => io::export(py, a),
-        Op::Import(a) => io::import(py, a),
         Op::File(a) => io::file(py, a),
         Op::Undo(a) => io::undo(py, a),
         Op::Asset(a) => asset::run(py, a),
@@ -158,11 +167,13 @@ pub fn run_body(py: Python<'_>, job: &Job, op: &Op) -> OpResult {
         }
         Op::Modifier(a) => modifier::run(py, a),
         Op::Material(a) => material::run(py, a),
+        Op::MeshEdit(a) if a.op == MeshEditOp::SetGeometry => mesh::set(py, &a.to_set_geometry()),
         Op::MeshEdit(a) => mesh_edit::run(py, a),
         Op::Uv(a) => uv::run(py, a),
         Op::Bake(a) => bake::run(py, a),
         Op::Animate(a) => animate::run(py, a),
         Op::Stage(a) => stage::run(py, a),
+        Op::Measure(a) if a.action == MeasureAction::Check => check::run(py, &a.to_check()),
         Op::Measure(a) => {
             let ov = ctx::enter(py)?;
             let result = measure::run(py, a);

@@ -18,15 +18,9 @@ pub enum Op {
     Exec(ExecArgs),
     Scene(SceneArgs),
     Inspect(InspectArgs),
-    Docs(DocsArgs),
     Look(LookArgs),
     Render(RenderArgs),
-    MeshGet(MeshGetArgs),
-    MeshSet(MeshSetArgs),
-    Check(CheckArgs),
     Nodes(NodesArgs),
-    Export(ExportArgs),
-    Import(ImportArgs),
     File(FileArgs),
     Undo(UndoArgs),
     Asset(AssetArgs),
@@ -52,15 +46,9 @@ impl Op {
             Op::Exec(_) => "exec",
             Op::Scene(_) => "scene",
             Op::Inspect(_) => "inspect",
-            Op::Docs(_) => "docs",
             Op::Look(_) => "look",
             Op::Render(_) => "render",
-            Op::MeshGet(_) => "mesh_get",
-            Op::MeshSet(_) => "mesh_set",
-            Op::Check(_) => "check",
             Op::Nodes(_) => "nodes",
-            Op::Export(_) => "export",
-            Op::Import(_) => "import",
             Op::File(_) => "file",
             Op::Undo(_) => "undo",
             Op::Asset(_) => "asset",
@@ -81,9 +69,9 @@ impl Op {
     /// True when the operation can change the scene or write to disk.
     pub fn mutates(&self) -> bool {
         match self {
-            Op::Ping | Op::Shutdown | Op::Inspect(_) | Op::Docs(_) | Op::Look(_) => false,
+            Op::Ping | Op::Shutdown | Op::Inspect(_) | Op::Look(_) => false,
             Op::Scene(a) => !is_list(&a.view_layer_action),
-            Op::MeshGet(_) | Op::Check(_) | Op::Measure(_) => false,
+            Op::Measure(_) => false,
             Op::Material(a) => match a.action {
                 MaterialAction::List => false,
                 MaterialAction::Textures => !matches!(a.mode.as_deref(), None | Some("list")),
@@ -115,7 +103,7 @@ impl Op {
                     })
             }
             Op::Render(a) => !matches!(a.action, RenderAction::Status | RenderAction::Image),
-            Op::MeshSet(_) | Op::Export(_) | Op::Import(_) | Op::Undo(_) | Op::Asset(_) => true,
+            Op::Undo(_) | Op::Asset(_) => true,
         }
     }
 }
@@ -199,24 +187,90 @@ pub struct SceneArgs {
     pub material_override: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct InspectArgs {
-    /// What to inspect. Either "kind:Name" (object, mesh, material, world,
-    /// collection, image, node_group, action, armature, camera, light, curve,
-    /// scene, text) or a path under bpy.data such as
-    /// objects["Cube"].modifiers["Bevel"]. "scene" alone is the current scene.
-    pub target: String,
-    /// How many levels of nested structs to expand (default 1, max 3).
-    #[serde(default)]
-    pub depth: Option<u8>,
-    /// Also list properties that still have their default value.
-    #[serde(default)]
-    pub all: bool,
+#[serde(rename_all = "snake_case")]
+pub enum InspectAction {
+    /// Every property of one datablock or struct (target).
+    #[default]
+    Datablock,
+    /// The Blender Python API of the running Blender: an operator, a type, a
+    /// member, or a search (query).
+    Docs,
+    /// Mesh geometry in bulk: counts and bounds, and on request vertices,
+    /// faces, edges, normals or UVs, paged (object).
+    Mesh,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct InspectArgs {
+    #[serde(default)]
+    pub action: InspectAction,
+    /// For datablock: what to inspect. Either "kind:Name" (object, mesh,
+    /// material, world, collection, image, node_group, action, armature,
+    /// camera, light, curve, scene, text) or a path under bpy.data such as
+    /// objects["Cube"].modifiers["Bevel"]. "scene" alone is the current scene.
+    #[serde(default)]
+    pub target: String,
+    /// For datablock: how many levels of nested structs to expand (default 1,
+    /// max 3).
+    #[serde(default)]
+    pub depth: Option<u8>,
+    /// For datablock: also list properties that still have their default value.
+    #[serde(default)]
+    pub all: bool,
+    /// For docs: an operator ("mesh.bevel" or "bpy.ops.mesh.bevel"), a type
+    /// ("BevelModifier", "bpy.types.Object"), a type member
+    /// ("Object.ray_cast"), or free text to search names and descriptions.
+    #[serde(default)]
+    pub query: String,
+    /// For docs: maximum search hits (default 25).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// For mesh: the mesh object's name.
+    #[serde(default)]
+    pub object: String,
+    /// For mesh: arrays to return. Any of: verts, faces, edges, normals, uvs.
+    /// Empty returns counts and bounds only.
+    #[serde(default)]
+    pub include: Vec<String>,
+    /// For mesh: read it with modifiers applied.
+    #[serde(default)]
+    pub evaluated: bool,
+    /// For mesh: coordinates in world space instead of object space.
+    #[serde(default)]
+    pub world: bool,
+    /// For mesh: first element returned, for paging.
+    #[serde(default)]
+    pub start: usize,
+    /// For mesh: maximum elements per array (default 500).
+    #[serde(default)]
+    pub count: Option<usize>,
+}
+
+impl InspectArgs {
+    pub fn to_docs(&self) -> DocsArgs {
+        DocsArgs {
+            query: self.query.clone(),
+            limit: self.limit,
+        }
+    }
+
+    pub fn to_mesh_get(&self) -> MeshGetArgs {
+        MeshGetArgs {
+            object: self.object.clone(),
+            include: self.include.clone(),
+            evaluated: self.evaluated,
+            world: self.world,
+            start: self.start,
+            count: self.count,
+        }
+    }
+}
+
+/// What the bridge handler takes; the tool argument is the action in the merged struct.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DocsArgs {
     /// An operator ("mesh.bevel" or "bpy.ops.mesh.bevel"), a type
     /// ("BevelModifier", "bpy.types.Object"), a type member
@@ -368,8 +422,8 @@ pub struct RenderArgs {
     pub preview_size: Option<u32>,
 }
 
+/// What the bridge handler takes; the tool argument is the action in the merged struct.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct MeshGetArgs {
     /// Mesh object name.
     pub object: String,
@@ -391,8 +445,8 @@ pub struct MeshGetArgs {
     pub count: Option<usize>,
 }
 
+/// What the bridge handler takes; the tool argument is the action in the merged struct.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct MeshSetArgs {
     /// Object name. Created if missing; otherwise its geometry is replaced.
     pub object: String,
@@ -437,8 +491,8 @@ pub enum CheckProfile {
     Scene,
 }
 
+/// What the bridge handler takes; the tool argument is the action in the merged struct.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CheckArgs {
     /// Mesh objects to check. Default: all visible meshes.
     #[serde(default)]
@@ -560,8 +614,8 @@ pub enum ExportPreset {
     Print,
 }
 
+/// What the bridge handler takes; the tool argument is the action in the merged struct.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ExportArgs {
     /// Destination file. The extension picks the format (glb, gltf, fbx, obj,
     /// stl, ply, usd, usdc, usda, usdz, abc) unless a preset does.
@@ -599,8 +653,8 @@ pub struct ExportArgs {
     pub options: Map<String, Value>,
 }
 
+/// What the bridge handler takes; the tool argument is the action in the merged struct.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ImportArgs {
     /// File to import: glb, gltf, fbx, obj, stl, ply, usd*, abc, svg, or blend
     /// (appends or links its objects/collections).
@@ -636,6 +690,12 @@ pub enum FileAction {
     SaveCopy,
     /// Start from the default scene.
     New,
+    /// Write objects to glTF/GLB, FBX, OBJ, STL, PLY, USD or Alembic (path).
+    /// Presets set axes, scale and options for a destination.
+    Export,
+    /// Bring in a 3D file (glb, gltf, fbx, obj, stl, ply, usd*, abc, svg), or
+    /// append or link objects or collections from a .blend (path).
+    Import,
     /// List external/packed images and linked .blend libraries, flagging missing files.
     Deps,
     /// Search `roots` to relink missing images and libraries (use dry_run=true to plan).
@@ -653,7 +713,10 @@ pub enum FileAction {
 pub struct FileArgs {
     #[serde(default)]
     pub action: FileAction,
-    /// For open, save_as and save_copy.
+    /// For open, save_as, save_copy and validate: the .blend file. For export:
+    /// the destination, whose extension picks the format (glb, gltf, fbx, obj,
+    /// stl, ply, usd, usdc, usda, usdz, abc) unless a preset does. For import:
+    /// the file (glb, gltf, fbx, obj, stl, ply, usd*, abc, svg, or blend).
     #[serde(default)]
     pub path: Option<String>,
     /// For open and new: proceed even if the current file has unsaved changes.
@@ -688,6 +751,80 @@ pub struct FileArgs {
     /// prove it loads (takes a few seconds).
     #[serde(default)]
     pub cold_reopen: bool,
+    /// For export: object names or globs to export (default: the whole scene).
+    /// For import of a .blend: only the objects matching these name globs
+    /// (empty = all).
+    #[serde(default)]
+    pub objects: Vec<String>,
+    /// For export: only the currently selected objects.
+    #[serde(default)]
+    pub selected: bool,
+    /// For export: destination preset.
+    #[serde(default)]
+    pub preset: Option<ExportPreset>,
+    /// For export: write triangles instead of quads and n-gons (FBX, OBJ, PLY,
+    /// USD, Alembic). glTF and STL always store triangles.
+    #[serde(default)]
+    pub triangulate: Option<bool>,
+    /// For export: scale applied to the written file (FBX, OBJ, STL, PLY,
+    /// Alembic), e.g. 100 for centimetres. Overrides the preset's scale.
+    #[serde(default)]
+    pub unit_scale: Option<f64>,
+    /// For export: forward axis of the file: X, Y, Z, -X, -Y or -Z (FBX, OBJ,
+    /// STL, PLY, USD).
+    #[serde(default)]
+    pub axis_forward: Option<String>,
+    /// For export: up axis of the file: X, Y, Z, -X, -Y or -Z (glTF accepts Y or Z).
+    #[serde(default)]
+    pub axis_up: Option<String>,
+    /// For export: import the written file into a scratch collection, compare
+    /// its mesh objects, triangles and materials with what was exported, then
+    /// remove everything it brought in. The scene is left as it was.
+    #[serde(default)]
+    pub verify_reimport: bool,
+    /// For import of a .blend: link datablocks instead of appending copies.
+    #[serde(default)]
+    pub link: bool,
+    /// For import of a .blend: import collections matching these name globs
+    /// instead of raw objects.
+    #[serde(default)]
+    pub collections: Vec<String>,
+    /// For import: collection to place the imported objects or collections
+    /// into (created if missing).
+    #[serde(default)]
+    pub collection: Option<String>,
+    /// For export and import: extra keyword arguments for the operator; for
+    /// export they override the preset and the typed fields.
+    #[serde(default)]
+    pub options: Map<String, Value>,
+}
+
+impl FileArgs {
+    pub fn to_export(&self) -> ExportArgs {
+        ExportArgs {
+            path: self.path.clone().unwrap_or_default(),
+            objects: self.objects.clone(),
+            selected: self.selected,
+            preset: self.preset,
+            triangulate: self.triangulate,
+            unit_scale: self.unit_scale,
+            axis_forward: self.axis_forward.clone(),
+            axis_up: self.axis_up.clone(),
+            verify_reimport: self.verify_reimport,
+            options: self.options.clone(),
+        }
+    }
+
+    pub fn to_import(&self) -> ImportArgs {
+        ImportArgs {
+            path: self.path.clone().unwrap_or_default(),
+            link: self.link,
+            objects: self.objects.clone(),
+            collections: self.collections.clone(),
+            collection: self.collection.clone(),
+            options: self.options.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1019,6 +1156,9 @@ pub struct MaterialArgs {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum MeshEditOp {
+    /// Create a mesh object, or replace the geometry of an existing one, from
+    /// verts and faces in one call: fast for any size. objects[0] names it.
+    SetGeometry,
     /// Merge vertices closer than `distance` (default 0.0001).
     Merge,
     /// Recalculate normals to point outside.
@@ -1104,7 +1244,9 @@ pub struct MeshSelect {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct MeshEditArgs {
-    /// Mesh objects: names or globs.
+    /// Mesh objects: names or globs. For set_geometry: the one object to
+    /// create or whose geometry to replace (a name, not a glob).
+    #[serde(default)]
     pub objects: Vec<String>,
     pub op: MeshEditOp,
     #[serde(default)]
@@ -1146,7 +1288,8 @@ pub struct MeshEditArgs {
     /// For bevel: profile shape, 0-1 (default 0.5, round).
     #[serde(default)]
     pub profile: Option<f64>,
-    /// For set_face_material: material name.
+    /// For set_face_material: material name. For set_geometry: a material to
+    /// assign (must exist).
     #[serde(default)]
     pub material: Option<String>,
     /// For triangulate, dissolve, quads and shade_auto: keep the mesh's
@@ -1160,6 +1303,44 @@ pub struct MeshEditArgs {
     /// For boolean: EXACT (default), FAST or MANIFOLD.
     #[serde(default)]
     pub solver: Option<String>,
+    /// For set_geometry: vertex positions in object space: [[x, y, z], ...].
+    #[serde(default)]
+    pub verts: Vec<[f32; 3]>,
+    /// For set_geometry: faces as lists of vertex indices, counter-clockwise
+    /// seen from outside.
+    #[serde(default)]
+    pub faces: Vec<Vec<u32>>,
+    /// For set_geometry: loose edges as vertex index pairs. Face edges are derived.
+    #[serde(default)]
+    pub edges: Vec<[u32; 2]>,
+    /// For set_geometry: one [u, v] per face corner, in face order.
+    #[serde(default)]
+    pub uvs: Vec<[f32; 2]>,
+    /// For set_geometry: shade smooth instead of flat.
+    #[serde(default)]
+    pub smooth: bool,
+    /// For set_geometry: collection for a new object (default: the scene's).
+    #[serde(default)]
+    pub collection: Option<String>,
+    /// For set_geometry: location of a new object.
+    #[serde(default)]
+    pub location: Option<[f32; 3]>,
+}
+
+impl MeshEditArgs {
+    pub fn to_set_geometry(&self) -> MeshSetArgs {
+        MeshSetArgs {
+            object: self.objects.first().cloned().unwrap_or_default(),
+            verts: self.verts.clone(),
+            faces: self.faces.clone(),
+            edges: self.edges.clone(),
+            uvs: self.uvs.clone(),
+            smooth: self.smooth,
+            collection: self.collection.clone(),
+            material: self.material.clone(),
+            location: self.location,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1447,6 +1628,11 @@ pub enum MeasureAction {
     /// Audit how objects sit on ground: gap to the surface below, tilt from
     /// upright, overlap with exclude objects.
     Placement,
+    /// Validate meshes or the whole scene (profile) and report concrete
+    /// problems with counts: non-manifold and boundary edges, flipped normals,
+    /// zero-area faces, duplicate and loose vertices, n-gons, UVs, scale and
+    /// the budget of the destination. Reports only; mesh_edit does the fixing.
+    Check,
 }
 
 /// One ray of a batch raycast.
@@ -1468,7 +1654,8 @@ pub struct RaySpec {
 pub struct MeasureArgs {
     #[serde(default)]
     pub action: MeasureAction,
-    /// Names or globs. Default for bounds and overlaps: all visible objects.
+    /// Names or globs. Default for bounds and overlaps: all visible objects;
+    /// for check: all visible meshes.
     #[serde(default)]
     pub objects: Vec<String>,
     /// For raycast, world space.
@@ -1514,6 +1701,26 @@ pub struct MeasureArgs {
     /// For placement: largest ground gap or sink in metres (default 0.01).
     #[serde(default)]
     pub tolerance: Option<f64>,
+    /// For check: what the result is for (general, game, print, scene).
+    #[serde(default)]
+    pub profile: CheckProfile,
+    /// For check: check the mesh as exported, with modifiers applied (default true).
+    #[serde(default)]
+    pub evaluated: Option<bool>,
+    /// For check: triangle budget per object, overriding the profile's.
+    #[serde(default)]
+    pub max_tris: Option<usize>,
+}
+
+impl MeasureArgs {
+    pub fn to_check(&self) -> CheckArgs {
+        CheckArgs {
+            objects: self.objects.clone(),
+            profile: self.profile,
+            evaluated: self.evaluated,
+            max_tris: self.max_tris,
+        }
+    }
 }
 
 /// Tools that can be steps of a batch.
@@ -1523,7 +1730,6 @@ pub const BATCH_OPS: &[&str] = &[
     "modifier",
     "material",
     "mesh_edit",
-    "mesh_set",
     "nodes",
     "uv",
     "animate",
@@ -1531,12 +1737,20 @@ pub const BATCH_OPS: &[&str] = &[
     "scene",
     "inspect",
     "measure",
-    "check",
-    "mesh_get",
     "file",
-    "import",
-    "export",
     "exec",
+];
+
+/// Names of tools that were merged into others: the tool that took them over
+/// and the argument that tells them apart, so plans written for the old names
+/// still run.
+const RENAMED_STEPS: &[(&str, &str, &str, &str)] = &[
+    ("docs", "inspect", "action", "docs"),
+    ("mesh_get", "inspect", "action", "mesh"),
+    ("check", "measure", "action", "check"),
+    ("export", "file", "action", "export"),
+    ("import", "file", "action", "import"),
+    ("mesh_set", "mesh_edit", "op", "set_geometry"),
 ];
 
 /// Most steps one batch may hold.
@@ -1546,8 +1760,7 @@ pub const MAX_BATCH_STEPS: usize = 200;
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BatchStep {
     /// The tool this step calls: object, set, modifier, material, mesh_edit,
-    /// mesh_set, nodes, uv, animate, stage, scene, inspect, measure, check,
-    /// mesh_get, file, import, export or exec.
+    /// nodes, uv, animate, stage, scene, inspect, measure, file or exec.
     pub op: String,
     /// The arguments of that tool, exactly as it takes them on its own.
     #[serde(default)]
@@ -1564,6 +1777,23 @@ impl BatchStep {
             serde_json::from_value(Value::Object(args.clone()))
                 .map_err(|e| format!("bad arguments: {e}"))
         }
+        // Plans written for a tool that has since been merged into another.
+        if let Some((_, tool, key, value)) = RENAMED_STEPS.iter().find(|r| r.0 == self.op) {
+            let mut args = self.args.clone();
+            if *key == "op"
+                && let Some(Value::String(name)) = args.remove("object")
+            {
+                args.insert("objects".into(), Value::Array(vec![Value::String(name)]));
+            }
+            args.entry(key.to_string())
+                .or_insert_with(|| Value::String(value.to_string()));
+            return BatchStep {
+                op: tool.to_string(),
+                args,
+                id: self.id.clone(),
+            }
+            .to_op();
+        }
         let a = &self.args;
         Ok(match self.op.as_str() {
             "object" => Op::Object(parse(a)?),
@@ -1571,7 +1801,6 @@ impl BatchStep {
             "modifier" => Op::Modifier(parse(a)?),
             "material" => Op::Material(parse(a)?),
             "mesh_edit" => Op::MeshEdit(parse(a)?),
-            "mesh_set" => Op::MeshSet(parse(a)?),
             "nodes" => Op::Nodes(parse(a)?),
             "uv" => Op::Uv(parse(a)?),
             "animate" => Op::Animate(parse(a)?),
@@ -1579,11 +1808,7 @@ impl BatchStep {
             "scene" => Op::Scene(parse(a)?),
             "inspect" => Op::Inspect(parse(a)?),
             "measure" => Op::Measure(parse(a)?),
-            "check" => Op::Check(parse(a)?),
-            "mesh_get" => Op::MeshGet(parse(a)?),
             "file" => Op::File(parse(a)?),
-            "import" => Op::Import(parse(a)?),
-            "export" => Op::Export(parse(a)?),
             "exec" => Op::Exec(parse(a)?),
             "batch" => return Err("a batch cannot contain another batch".into()),
             other => {
@@ -1781,5 +2006,55 @@ mod tests {
             });
             assert!(op.mutates(), "read_only={read_only}");
         }
+    }
+
+    #[test]
+    fn old_step_names_still_run_as_the_merged_tools() {
+        let op = |name: &str, args: Value| step(name, args).to_op().unwrap();
+        let Op::Measure(m) = op("check", json!({"profile": "print", "objects": ["A"]})) else {
+            panic!("check is a measure action now");
+        };
+        assert_eq!(m.action, MeasureAction::Check);
+        assert_eq!(m.to_check().profile, CheckProfile::Print);
+        assert!(!Op::Measure(m).mutates());
+
+        let Op::MeshEdit(e) = op("mesh_set", json!({"object": "Quad", "verts": [[0, 0, 0]]}))
+        else {
+            panic!("mesh_set is a mesh_edit op now");
+        };
+        assert_eq!(e.op, MeshEditOp::SetGeometry);
+        assert_eq!(e.to_set_geometry().object, "Quad");
+        assert!(Op::MeshEdit(e).mutates());
+
+        let Op::Inspect(i) = op("docs", json!({"query": "mesh.bevel"})) else {
+            panic!("docs is an inspect action now");
+        };
+        assert_eq!(
+            (i.action, i.to_docs().query.as_str()),
+            (InspectAction::Docs, "mesh.bevel")
+        );
+        let Op::Inspect(i) = op("mesh_get", json!({"object": "Cube", "include": ["verts"]})) else {
+            panic!("mesh_get is an inspect action now");
+        };
+        assert_eq!(i.action, InspectAction::Mesh);
+        assert!(!Op::Inspect(i).mutates());
+
+        let Op::File(f) = op("export", json!({"path": "a.glb", "preset": "unity"})) else {
+            panic!("export is a file action now");
+        };
+        assert_eq!(f.action, FileAction::Export);
+        assert_eq!(f.to_export().path, "a.glb");
+        assert!(Op::File(f).mutates());
+        let Op::File(f) = op("import", json!({"path": "a.blend", "link": true})) else {
+            panic!("import is a file action now");
+        };
+        assert!(f.action == FileAction::Import && f.to_import().link);
+
+        // The new names parse as they are, and an explicit action is kept.
+        let Op::Inspect(i) = op("inspect", json!({"action": "docs", "query": "x"})) else {
+            panic!()
+        };
+        assert_eq!(i.action, InspectAction::Docs);
+        assert!(step("nope", json!({})).to_op().is_err());
     }
 }

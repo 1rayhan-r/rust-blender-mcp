@@ -351,7 +351,7 @@ fn select_domain(op: MeshEditOp) -> Option<&'static str> {
             Some("FACE")
         }
         Decimate | Subdivide | Remesh | ShadeAuto | ConvexHull | Boolean | SeparateLoose
-        | SeparateMaterial => None,
+        | SeparateMaterial | SetGeometry => None,
     }
 }
 
@@ -761,6 +761,10 @@ fn edit<'py>(
                 "REMESH",
                 &[("mode", json!("VOXEL")), ("voxel_size", json!(size))],
             )?;
+        }
+        // Routed to mesh::set before it gets here.
+        MeshEditOp::SetGeometry => {
+            return Err(invalid("set_geometry is handled by the dispatcher"));
         }
         MeshEditOp::Boolean => {
             let cutter =

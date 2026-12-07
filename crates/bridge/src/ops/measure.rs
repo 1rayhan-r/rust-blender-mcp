@@ -1412,6 +1412,8 @@ pub fn run(py: Python<'_>, a: &MeasureArgs) -> OpResult {
         MeasureAction::SurfaceSample => surface_sample(py, a),
         MeasureAction::Section => section(py, a),
         MeasureAction::Placement => placement(py, a),
+        // Routed to check::run before it gets here.
+        MeasureAction::Check => Err(invalid("check is handled by the dispatcher")),
         MeasureAction::Islands => islands(py, a),
         MeasureAction::Nearest => nearest_points(py, a),
         MeasureAction::CameraPick => camera_pick(py, a),

@@ -1234,6 +1234,8 @@ pub fn file(py: Python<'_>, a: &FileArgs) -> OpResult {
         FileAction::Relink => file_relink(py, a),
         FileAction::Purge => file_purge(py, a),
         FileAction::Validate => validate(py, a, &current),
+        FileAction::Export => export(py, &a.to_export()),
+        FileAction::Import => import(py, &a.to_import()),
     }
 }
 

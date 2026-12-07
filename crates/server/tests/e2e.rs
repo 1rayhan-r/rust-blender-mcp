@@ -194,15 +194,9 @@ fn full_workflow() {
         "exec",
         "scene",
         "inspect",
-        "docs",
         "look",
         "render",
-        "mesh_get",
-        "mesh_set",
-        "check",
         "nodes",
-        "export",
-        "import",
         "file",
         "undo",
         "assets",
@@ -219,6 +213,10 @@ fn full_workflow() {
         "measure",
     ] {
         assert!(names.contains(&expected), "tool {expected} is missing");
+    }
+    assert_eq!(names.len(), 21, "tools: {names:?}");
+    for merged in ["docs", "mesh_get", "mesh_set", "check", "export", "import"] {
+        assert!(!names.contains(&merged), "{merged} should have been merged");
     }
 
     let launched = mcp.ok("session", json!({"action": "launch", "headless": true}));
@@ -274,8 +272,8 @@ fn full_workflow() {
 
     // Geometry in, as one transaction with a diff.
     let made = mcp.ok(
-        "mesh_set",
-        json!({"object": "E2E_Pyramid", "verts": [[0,0,0],[1,0,0],[1,1,0],[0,1,0],[0.5,0.5,1]], "faces": [[0,3,2,1],[0,1,4],[1,2,4],[2,3,4],[3,0,4]]}),
+        "mesh_edit",
+        json!({"op": "set_geometry", "objects": ["E2E_Pyramid"], "verts": [[0,0,0],[1,0,0],[1,1,0],[0,1,0],[0.5,0.5,1]], "faces": [[0,3,2,1],[0,1,4],[1,2,4],[2,3,4],[3,0,4]]}),
     );
     assert!(
         made.text.contains("Created mesh E2E_Pyramid") && made.text.contains("+ E2E_Pyramid"),
@@ -285,8 +283,8 @@ fn full_workflow() {
 
     // The analysis sees a closed, correctly wound solid.
     let checked = mcp.ok(
-        "check",
-        json!({"objects": ["E2E_Pyramid"], "profile": "print"}),
+        "measure",
+        json!({"action": "check", "objects": ["E2E_Pyramid"], "profile": "print"}),
     );
     assert!(
         checked.text.contains("watertight") && checked.text.contains("0 error(s)"),
@@ -346,7 +344,7 @@ fn full_workflow() {
     assert_eq!(seen.images, 1, "{}", seen.text);
     let listed = mcp.ok("scene", json!({"name": "E2E_*"}));
     assert!(listed.text.contains("E2E_Pyramid  MESH"), "{}", listed.text);
-    let doc = mcp.ok("docs", json!({"query": "mesh.bevel"}));
+    let doc = mcp.ok("inspect", json!({"action": "docs", "query": "mesh.bevel"}));
     assert!(doc.text.contains("offset"), "{}", doc.text);
 
     // Out to disk and back.
@@ -356,8 +354,8 @@ fn full_workflow() {
     let selection = json!({"code": "(C.view_layer.objects.active.name, sorted(o.name for o in C.selected_objects))", "read_only": true});
     let before = mcp.ok("exec", selection.clone());
     let failed_export = mcp.call(
-        "export",
-        json!({"path": path_s, "objects": ["E2E_Pyramid", "E2E_Unlinked"]}),
+        "file",
+        json!({"action": "export", "path": path_s, "objects": ["E2E_Pyramid", "E2E_Unlinked"]}),
     );
     assert!(
         failed_export.error && failed_export.text.contains("view layer"),
@@ -367,8 +365,8 @@ fn full_workflow() {
     assert_eq!(mcp.ok("exec", selection).text, before.text);
 
     let exported = mcp.ok(
-        "export",
-        json!({"path": path_s, "objects": ["E2E_Pyr*", "E2E_Pyramid"], "preset": "godot"}),
+        "file",
+        json!({"action": "export", "path": path_s, "objects": ["E2E_Pyr*", "E2E_Pyramid"], "preset": "godot"}),
     );
     assert!(
         exported.text.contains("Exported 1 object(s)"),
@@ -379,7 +377,7 @@ fn full_workflow() {
         path.metadata().map(|m| m.len() > 100).unwrap_or(false),
         "export wrote no file"
     );
-    let imported = mcp.ok("import", json!({"path": path_s}));
+    let imported = mcp.ok("file", json!({"action": "import", "path": path_s}));
     assert!(
         imported.text.contains("+ E2E_Pyramid.001"),
         "{}",
@@ -482,7 +480,10 @@ fn structured_tools(mcp: &mut Mcp) {
         "ConvexHull",
     );
     has(
-        &mcp.ok("check", json!({"objects": ["E2E_Box"], "profile": "print"})),
+        &mcp.ok(
+            "measure",
+            json!({"action": "check", "objects": ["E2E_Box"], "profile": "print"}),
+        ),
         "watertight",
     );
     has(
@@ -762,7 +763,7 @@ cube.hide_render = True
 "#}),
     );
 
-    let report = mcp.ok("check", json!({"profile": "scene"}));
+    let report = mcp.ok("measure", json!({"action": "check", "profile": "scene"}));
     assert!(
         report.text.contains("missing image 'MissingNorm'"),
         "{}",
@@ -828,9 +829,9 @@ fn measure_islands_nearest_material_raycast_and_camera_pick() {
 
     // Create a two-island mesh and verify islands reports 2 islands
     mcp.ok(
-        "mesh_set",
+        "mesh_edit",
         json!({
-            "object": "TwoIslands",
+            "op": "set_geometry", "objects": ["TwoIslands"],
             "verts": [[0,0,0],[1,0,0],[0,1,0], [5,0,0],[6,0,0],[5,1,0]],
             "faces": [[0,1,2], [3,4,5]]
         }),
@@ -892,9 +893,9 @@ fn scene_material_filter_object_visibility_collection_modes_and_separate() {
 
     // Separate loose islands into separate objects
     mcp.ok(
-        "mesh_set",
+        "mesh_edit",
         json!({
-            "object": "SplitMe",
+            "op": "set_geometry", "objects": ["SplitMe"],
             "verts": [[0,0,0],[1,0,0],[0,1,0], [4,0,0],[5,0,0],[4,1,0]],
             "faces": [[0,1,2], [3,4,5]]
         }),
@@ -983,7 +984,10 @@ fn import_blend_selective_link_and_export_receipt() {
     mcp.ok("file", json!({"action": "save_as", "path": lib}));
 
     // Export receipt includes size_bytes and sha256
-    let exp = mcp.ok("export", json!({"path": glb, "objects": ["Lib_Keep"]}));
+    let exp = mcp.ok(
+        "file",
+        json!({"action": "export", "path": glb, "objects": ["Lib_Keep"]}),
+    );
     assert!(exp.text.contains("sha256="), "{}", exp.text);
     assert_eq!(exp.data["object_count"], json!(1));
     assert!(exp.data["sha256"].as_str().unwrap_or("").len() == 64);
@@ -991,8 +995,8 @@ fn import_blend_selective_link_and_export_receipt() {
     // Start fresh file and selectively link only Lib_Keep into ImportedColl
     mcp.ok("file", json!({"action": "new", "discard_changes": true}));
     let imp = mcp.ok(
-        "import",
-        json!({"path": lib, "link": true, "objects": ["Lib_Keep"], "collection": "ImportedColl"}),
+        "file",
+        json!({"action": "import", "path": lib, "link": true, "objects": ["Lib_Keep"], "collection": "ImportedColl"}),
     );
     assert!(imp.text.contains("Linked 1 object(s)"), "{}", imp.text);
     let sc = mcp.ok("scene", json!({"name": "Lib_*"}));
@@ -1873,8 +1877,8 @@ C.scene.eevee.taa_render_samples)"});
 
     // A flipped face shows red.
     mcp.ok(
-        "mesh_set",
-        json!({"object": "E2E_Flipped", "verts": [[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0]],
+        "mesh_edit",
+        json!({"op": "set_geometry", "objects": ["E2E_Flipped"], "verts": [[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0]],
                "faces": [[0, 3, 2, 1]]}),
     );
     let (_, text, img) = look(
@@ -2669,8 +2673,8 @@ fn mesh_edit_subelement_ops_and_verified_export() {
     let path = std::env::temp_dir().join(format!("bmcp_e2e_verify_{}.glb", std::process::id()));
     let path_s = path.to_string_lossy().to_string();
     let bad_scale = mcp.call(
-        "export",
-        json!({"path": path_s, "objects": ["E2E_Sub"], "unit_scale": 100}),
+        "file",
+        json!({"action": "export", "path": path_s, "objects": ["E2E_Sub"], "unit_scale": 100}),
     );
     assert!(
         bad_scale.error && bad_scale.text.contains("scale"),
@@ -2678,8 +2682,8 @@ fn mesh_edit_subelement_ops_and_verified_export() {
         bad_scale.text
     );
     let exported = mcp.ok(
-        "export",
-        json!({"path": path_s, "objects": ["E2E_Sub"], "triangulate": true, "axis_up": "Y",
+        "file",
+        json!({"action": "export", "path": path_s, "objects": ["E2E_Sub"], "triangulate": true, "axis_up": "Y",
                "verify_reimport": true}),
     );
     let verify = &exported.data["verify"];
@@ -2715,8 +2719,8 @@ fn mesh_edit_subelement_ops_and_verified_export() {
 
     let fbx = path.with_extension("fbx");
     let fbx_out = mcp.ok(
-        "export",
-        json!({"path": fbx.to_string_lossy(), "objects": ["E2E_Sub"], "triangulate": true,
+        "file",
+        json!({"action": "export", "path": fbx.to_string_lossy(), "objects": ["E2E_Sub"], "triangulate": true,
                "unit_scale": 1.0, "axis_forward": "-Z", "axis_up": "Y", "verify_reimport": true}),
     );
     assert_eq!(

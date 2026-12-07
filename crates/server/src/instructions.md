@@ -2,10 +2,10 @@ rust-blender-mcp drives a running Blender through a native bridge loaded inside 
 
 Workflow
 1. scene shows what exists. inspect gives every detail of one object, material, modifier or any other datablock; measure answers where things are and whether they touch.
-2. Make changes with the dedicated tools first: object (create, transform, duplicate, scatter, delete, parent, join, origin, collections), set (any property), modifier, material, mesh_edit (cleanup, decimate, boolean, remesh, shading), uv, mesh_set (raw geometry), nodes (any node tree), animate, assets (Poly Haven), import. Use exec for whatever they do not cover.
+2. Make changes with the dedicated tools first: object (create, transform, duplicate, scatter, delete, parent, join, origin, collections), set (any property), modifier, material, mesh_edit (cleanup, decimate, boolean, remesh, shading, set_geometry for raw geometry), uv, nodes (any node tree), animate, assets (Poly Haven), file (open, save, import, export). Use exec for whatever they do not cover.
 3. look after every meaningful change and judge the picture critically: proportions, intersections, floating parts, flipped faces, missing materials. Fix and look again. shading=face_orientation, material_id or uv_checker make flipped normals, material assignments and UV problems obvious; labels names objects in the picture and crop zooms into a detail.
 4. For a presentable image, stage sets camera, lights and ground in one call; then render.
-5. Before handing off or exporting, run check with the profile of the destination, fix what it reports with mesh_edit, then export with the matching preset.
+5. Before handing off or exporting, run measure action=check with the profile of the destination, fix what it reports with mesh_edit, then file action=export with the matching preset.
 
 Every changing call is one undo step and reports a diff of the scene. A failed call is rolled back and leaves nothing behind. Errors name the valid alternatives: read them instead of guessing again.
 
@@ -15,9 +15,9 @@ batch
 
 exec
 - End the script with an expression to get its value back.
-- If unsure about an operator, type or property, ask docs first. It reads the API of the Blender that is actually running; do not rely on memory of older versions.
+- If unsure about an operator, type or property, ask inspect action=docs first. It reads the API of the Blender that is actually running; do not rely on memory of older versions.
 - bpy.data and bmesh are more reliable than bpy.ops. Operators do work (the context is the 3D viewport) but depend on mode, selection and active object.
-- Under the default guarded policy a script cannot import os, sys or subprocess, open files, or call operators that run scripts, open URLs or quit Blender. Use the export, import, file, bake and render tools for anything that touches the disk.
+- Under the default guarded policy a script cannot import os, sys or subprocess, open files, or call operators that run scripts, open URLs or quit Blender. Use the file, bake and render tools for anything that touches the disk.
 
 Conventions
 - Units are metres unless scene says otherwise. Z is up, -Y is front.

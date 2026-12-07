@@ -7,10 +7,10 @@ use crate::jobs::RenderJobs;
 use crate::sessions::{Sessions, discover};
 use base64::Engine;
 use bmcp_proto::{
-    AnimateArgs, AssetArgs, BakeArgs, BatchArgs, CheckArgs, DocsArgs, ExecArgs, ExportArgs,
-    FailKind, FileAction, FileArgs, ImportArgs, InspectArgs, LookArgs, MaterialArgs, MeasureArgs,
-    MeshEditArgs, MeshGetArgs, MeshSetArgs, ModifierArgs, NodesArgs, ObjectArgs, Op, RenderAction,
-    RenderArgs, Reply, SceneArgs, SetArgs, StageArgs, UndoArgs, UvArgs,
+    AnimateArgs, AssetArgs, BakeArgs, BatchArgs, ExecArgs, FailKind, FileAction, FileArgs,
+    InspectArgs, LookArgs, MaterialArgs, MeasureArgs, MeshEditArgs, ModifierArgs, NodesArgs,
+    ObjectArgs, Op, RenderAction, RenderArgs, Reply, SceneArgs, SetArgs, StageArgs, UndoArgs,
+    UvArgs,
 };
 use rmcp::handler::server::{router::tool::ToolRouter, tool::ToolCallContext, wrapper::Parameters};
 use rmcp::model::{
@@ -325,7 +325,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Everything about one datablock or struct: its properties (those changed from default unless all=true), nested data, custom properties. Works on any type through RNA introspection.",
+        description = "Read-only lookups, picked by action. datablock (default): everything about one datablock or struct (target): its properties (those changed from default unless all=true), nested data, custom properties; works on any type through RNA introspection. docs: the Blender Python API read from the running Blender, so it matches this exact version: an operator, a type or a member for full signatures and enum values, or search by keywords (query); use it before guessing at an API. mesh: mesh geometry in bulk (object): counts and bounds, and on request vertex positions, faces, edges, normals or UVs, paged, with modifiers applied or in world space.",
         annotations(read_only_hint = true)
     )]
     async fn inspect(
@@ -333,17 +333,6 @@ impl BlenderServer {
         Parameters(args): Parameters<InspectArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.run(Op::Inspect(args)).await
-    }
-
-    #[tool(
-        description = "Blender Python API reference read from the running Blender, so it matches this exact version. Look up an operator, a type or a member for full signatures and enum values, or search by keywords. Use it before guessing at an API.",
-        annotations(read_only_hint = true)
-    )]
-    async fn docs(
-        &self,
-        Parameters(args): Parameters<DocsArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        self.run(Op::Docs(args)).await
     }
 
     #[tool(
@@ -509,38 +498,6 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Read mesh geometry in bulk: counts and bounds, and on request vertex positions, faces, edges, normals or UVs, paged. Can read with modifiers applied and in world space.",
-        annotations(read_only_hint = true)
-    )]
-    async fn mesh_get(
-        &self,
-        Parameters(args): Parameters<MeshGetArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        self.run(Op::MeshGet(args)).await
-    }
-
-    #[tool(
-        description = "Create a mesh object, or replace the geometry of an existing one, from vertex and face arrays in a single call. Fast for any size. One undo step."
-    )]
-    async fn mesh_set(
-        &self,
-        Parameters(args): Parameters<MeshSetArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        self.run(Op::MeshSet(args)).await
-    }
-
-    #[tool(
-        description = "Validate meshes or the whole scene and report concrete problems with counts: non-manifold and boundary edges, flipped normals, zero-area faces, duplicate and loose vertices, n-gons, missing UVs, unapplied scale, triangle budget, watertightness and volume. Pick the profile: general, game, print, or scene (missing textures/libraries, wrong color spaces, empty material slots, viewport-vs-render visibility mismatches, orphans).",
-        annotations(read_only_hint = true)
-    )]
-    async fn check(
-        &self,
-        Parameters(args): Parameters<CheckArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        self.run(Op::Check(args)).await
-    }
-
-    #[tool(
         description = "Node trees as data, for shader materials, worlds, geometry nodes and the compositor. get dumps a tree as JSON; apply builds or edits one from the same JSON (nodes, values, links, group interface) in one call and lays new nodes out; describe lists a node type's sockets and properties; search finds node types by name. Prefer this over writing node code by hand."
     )]
     async fn nodes(
@@ -551,27 +508,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Export to glTF/GLB, FBX, OBJ, STL, PLY, USD or Alembic. Presets set axes, scale and options for the destination: unity, unreal, godot, web, print; triangulate, unit_scale, axis_forward and axis_up map to each format's own options. verify_reimport reads the written file back and reports whether its objects, triangles and materials match, leaving the scene untouched. Exports the given objects, else the selected ones when selected=true, else the whole scene; the selection is left as it was."
-    )]
-    async fn export(
-        &self,
-        Parameters(args): Parameters<ExportArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        self.run(Op::Export(args)).await
-    }
-
-    #[tool(
-        description = "Import a 3D file (glTF/GLB, FBX, OBJ, STL, PLY, USD, Alembic, SVG) or append/link selective objects or collections from a .blend (supports link=true, objects/collections glob filters, and destination collection). Reports what was added. One undo step."
-    )]
-    async fn import(
-        &self,
-        Parameters(args): Parameters<ImportArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        self.run(Op::Import(args)).await
-    }
-
-    #[tool(
-        description = "The .blend file: info, open, save, save_as, save_copy (a checkpoint that leaves the working file alone; supports compress, no_thumbnail, verify), new, deps (list images/libraries and missing files), relink (find missing assets under roots), purge (count or remove orphan datablocks), and validate (header, size and SHA-256 of a .blend and, with cold_reopen=true, a reopen in a separate background Blender to prove it loads). atomic=true makes save_as and save_copy write a temporary file, check it and rename it into place, so a failed save never damages an existing file. Opening or starting a new file refuses to drop unsaved changes unless told to."
+        description = "Files: the .blend and 3D exchange formats. The .blend: info, open, save, save_as, save_copy (a checkpoint that leaves the working file alone; supports compress, no_thumbnail, verify), new, deps (list images/libraries and missing files), relink (find missing assets under roots), purge (count or remove orphan datablocks), and validate (header, size and SHA-256 of a .blend and, with cold_reopen=true, a reopen in a separate background Blender to prove it loads). atomic=true makes save_as and save_copy write a temporary file, check it and rename it into place, so a failed save never damages an existing file. Opening or starting a new file refuses to drop unsaved changes unless told to. export writes objects to glTF/GLB, FBX, OBJ, STL, PLY, USD or Alembic: presets set axes, scale and options for the destination (unity, unreal, godot, web, print); triangulate, unit_scale, axis_forward and axis_up map to each format's own options; verify_reimport reads the written file back and reports whether its objects, triangles and materials match, leaving the scene untouched; it exports the given objects, else the selected ones when selected=true, else the whole scene. import brings in a 3D file (glTF/GLB, FBX, OBJ, STL, PLY, USD, Alembic, SVG) or appends/links objects or collections from a .blend (link, objects/collections glob filters, destination collection) and reports what was added; one undo step."
     )]
     async fn file(
         &self,
@@ -644,8 +581,9 @@ impl BlenderServer {
                         .map(|(_, p)| p.to_string_lossy().replace('\\', "/"))
                 };
                 let op = match fetched.kind {
-                    AssetKind::Model => Op::Import(ImportArgs {
-                        path: path_of("model").unwrap_or_default(),
+                    AssetKind::Model => Op::File(FileArgs {
+                        action: FileAction::Import,
+                        path: path_of("model"),
                         ..Default::default()
                     }),
                     kind => {
@@ -721,7 +659,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Process meshes in one call: merge by distance, recalculate or flip normals, triangulate, tris to quads, decimate to a ratio or triangle count, subdivide, voxel remesh, fill holes, delete loose geometry, remove degenerates, limited dissolve, shade smooth/flat/auto, convex hull, boolean with another object (applied, or kept as a live modifier), symmetrize, separate loose parts or by material, and modelling on parts of a mesh: extrude, inset, bevel, set_face_material, set_sharp. select restricts an edit to faces, edges or vertices by index, material or bounding box. preserve_normals keeps custom split normals through triangulate, dissolve and shade_auto. Reports counts before and after. The fixes for what check reports."
+        description = "Process meshes in one call: merge by distance, recalculate or flip normals, triangulate, tris to quads, decimate to a ratio or triangle count, subdivide, voxel remesh, fill holes, delete loose geometry, remove degenerates, limited dissolve, shade smooth/flat/auto, convex hull, boolean with another object (applied, or kept as a live modifier), symmetrize, separate loose parts or by material, and modelling on parts of a mesh: extrude, inset, bevel, set_face_material, set_sharp. select restricts an edit to faces, edges or vertices by index, material or bounding box. preserve_normals keeps custom split normals through triangulate, dissolve and shade_auto. set_geometry creates a mesh object, or replaces the geometry of an existing one, from verts and faces in one call: fast for any size, objects[0] names it. Reports counts before and after. The fixes for what measure action=check reports."
     )]
     async fn mesh_edit(
         &self,
@@ -769,7 +707,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Spatial facts in world space with modifiers applied: bounding boxes, distance and closest points between two objects, ray casts (one or a batch, with hit material), intersecting object pairs, mesh islands, nearest surface points, camera pixel picking (image [x, y] -> object/face/material), a height grid sampled over a surface, a plane section through meshes, and a placement audit (ground gap, tilt, no-go overlap). Use it to place things precisely, inspect renders and find floating or interpenetrating parts. Results also come back as structured data.",
+        description = "Spatial facts in world space with modifiers applied: bounding boxes, distance and closest points between two objects, ray casts (one or a batch, with hit material), intersecting object pairs, mesh islands, nearest surface points, camera pixel picking (image [x, y] -> object/face/material), a height grid sampled over a surface, a plane section through meshes, and a placement audit (ground gap, tilt, no-go overlap). Use it to place things precisely, inspect renders and find floating or interpenetrating parts. Results also come back as structured data. action=check validates meshes or the whole scene and reports concrete problems with counts: non-manifold and boundary edges, flipped normals, zero-area faces, duplicate and loose vertices, n-gons, missing UVs, unapplied scale, triangle budget, watertightness and volume. Pick its profile: general, game, print, or scene (missing textures/libraries, wrong color spaces, empty material slots, viewport-vs-render visibility mismatches, orphans). It only reports: mesh_edit fixes.",
         annotations(read_only_hint = true)
     )]
     async fn measure(
@@ -780,7 +718,7 @@ impl BlenderServer {
     }
 
     #[tool(
-        description = "Several tool calls in one round trip. Each step names a tool (object, set, modifier, material, mesh_edit, mesh_set, nodes, uv, animate, stage, scene, inspect, measure, check, mesh_get, file, import, export, exec) and its usual arguments. Every step is checked before any runs. By default the batch is atomic: one undo step, and if any step fails all of them are rolled back. dry_run only validates. expected_revision (the revision scene and file report) refuses to run if the scene changed meanwhile. Returns each step's result and the revision before and after."
+        description = "Several tool calls in one round trip. Each step names a tool (object, set, modifier, material, mesh_edit, nodes, uv, animate, stage, scene, inspect, measure, file, exec) and its usual arguments, including its action. Every step is checked before any runs. By default the batch is atomic: one undo step, and if any step fails all of them are rolled back. dry_run only validates. expected_revision (the revision scene and file report) refuses to run if the scene changed meanwhile. Returns each step's result and the revision before and after."
     )]
     async fn batch(
         &self,
@@ -945,7 +883,7 @@ const PROMPTS: &[(&str, &str, (&str, &str), &str)] = &[
             "asset",
             "What to make and for which engine, e.g. \"a wooden crate for Unity\"",
         ),
-        "Build this in Blender as a game-ready asset: {arg}\n\n1. scene to see what exists. Block out the shape with object create and mesh_edit (or mesh_set for exact geometry), real-world scale in metres, origin at the bottom centre (object origin=bottom).\n2. look after each step and fix what looks wrong before adding detail.\n3. Materials with material or nodes; uv method=smart before any texture.\n4. For a high-to-low workflow, bake normal and diffuse from the detailed model onto the low-poly one.\n5. object apply for rotation and scale, then check with profile game and fix every error with mesh_edit.\n6. export with the preset of the target engine, and report the triangle count and file size.",
+        "Build this in Blender as a game-ready asset: {arg}\n\n1. scene to see what exists. Block out the shape with object create and mesh_edit (or mesh_edit op=set_geometry for exact geometry), real-world scale in metres, origin at the bottom centre (object origin=bottom).\n2. look after each step and fix what looks wrong before adding detail.\n3. Materials with material or nodes; uv method=smart before any texture.\n4. For a high-to-low workflow, bake normal and diffuse from the detailed model onto the low-poly one.\n5. object apply for rotation and scale, then measure action=check with profile game and fix every error with mesh_edit.\n6. file action=export with the preset of the target engine, and report the triangle count and file size.",
     ),
     (
         "product_render",
@@ -960,13 +898,13 @@ const PROMPTS: &[(&str, &str, (&str, &str), &str)] = &[
             "object",
             "The object to prepare, and its intended size if known",
         ),
-        "Prepare this for 3D printing: {arg}\n\n1. check with profile print. Read every error.\n2. Fix in this order with mesh_edit: merge, delete_loose, degenerate, fill_holes, normals. If it is still not watertight, remesh with a voxel size small enough to keep the detail.\n3. Apply modifiers and transforms (modifier apply, object apply).\n4. check again until it reports watertight with zero errors, and confirm the size in millimetres is what is wanted.\n5. export with the print preset (STL in millimetres) and report volume and dimensions.",
+        "Prepare this for 3D printing: {arg}\n\n1. measure action=check with profile print. Read every error.\n2. Fix in this order with mesh_edit: merge, delete_loose, degenerate, fill_holes, normals. If it is still not watertight, remesh with a voxel size small enough to keep the detail.\n3. Apply modifiers and transforms (modifier apply, object apply).\n4. measure action=check again until it reports watertight with zero errors, and confirm the size in millimetres is what is wanted.\n5. file action=export with the print preset (STL in millimetres) and report volume and dimensions.",
     ),
     (
         "review_scene",
         "Inspect the open scene and report problems",
         ("focus", "Optional: what to pay attention to"),
-        "Review the current Blender scene and report what should be fixed. Focus: {arg}\n\nUse scene for the inventory, look (angles, then camera if there is one) to see it, check for mesh problems, measure overlaps for interpenetrating parts, and material list for unused or default materials. Do not change anything. Finish with a short list of concrete problems ordered by importance, each with the tool call that would fix it.",
+        "Review the current Blender scene and report what should be fixed. Focus: {arg}\n\nUse scene for the inventory, look (angles, then camera if there is one) to see it, measure action=check for mesh problems, measure overlaps for interpenetrating parts, and material list for unused or default materials. Do not change anything. Finish with a short list of concrete problems ordered by importance, each with the tool call that would fix it.",
     ),
 ];
 
