@@ -2684,6 +2684,46 @@ fn mesh_edit_subelement_ops_and_verified_export() {
         json!({"action": "delete", "objects": ["E2E_Normals"]}),
     );
 
+    // Decimate rebuilds the mesh: without preserve_normals the reply says the
+    // custom normals were not kept, with it they are carried over.
+    let custom_sphere = json!({"code": "import bpy\nbpy.ops.mesh.primitive_uv_sphere_add(segments=32, ring_count=16, location=(5, 0, 0))\no = bpy.context.object\no.name = 'E2E_Normals'\nme = o.data\nfor p in me.polygons: p.use_smooth = True\nme.normals_split_custom_set([(0, 0, 1)] * len(me.loops))"});
+    let up = json!({"code": "me = D.objects['E2E_Normals'].data\n(me.has_custom_normals, sum(n.vector.z > 0.99 for n in me.corner_normals) == len(me.loops), len(D.objects), len(D.meshes))",
+                    "read_only": true});
+    let counts = json!({"code": "(len(D.objects), len(D.meshes))", "read_only": true});
+    for preserve in [false, true] {
+        mcp.ok("exec", custom_sphere.clone());
+        let before = mcp.ok("exec", counts.clone()).text;
+        let decimated = mcp.ok(
+            "mesh_edit",
+            json!({"objects": ["E2E_Normals"], "op": "decimate", "ratio": 0.5, "preserve_normals": preserve}),
+        );
+        let normals = mcp.ok("exec", up.clone()).text;
+        if preserve {
+            assert_eq!(
+                decimated.data["objects"][0]["custom_normals_preserved"], true,
+                "{}",
+                decimated.text
+            );
+            assert!(normals.contains("(True, True,"), "{normals}");
+            assert_eq!(
+                mcp.ok("exec", counts.clone()).text,
+                before,
+                "copy left behind"
+            );
+        } else {
+            assert!(
+                decimated.text.contains("custom normals were not kept"),
+                "{}",
+                decimated.text
+            );
+            assert!(normals.contains("(True, False,"), "{normals}");
+        }
+        mcp.ok(
+            "object",
+            json!({"action": "delete", "objects": ["E2E_Normals"]}),
+        );
+    }
+
     // A boolean that stays a live modifier, with the cutter kept.
     mcp.ok(
         "object",
