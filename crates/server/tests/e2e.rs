@@ -6185,3 +6185,41 @@ len(D.objects)"}),
     strict.ok("session", json!({"action": "close"}));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[ignore = "needs Blender installed"]
+fn check_game_collapsed_uvs_on_plain_colour_material() {
+    let mut mcp = Mcp::start();
+    mcp.ok("session", json!({"action": "launch", "headless": true}));
+    // The startup cube's material is a plain Principled BSDF.
+    mcp.ok(
+        "exec",
+        json!({"code": "for l in D.objects['Cube'].data.uv_layers.active.data: l.uv = (0.5, 0.5)"}),
+    );
+    let check = json!({"action": "check", "objects": ["Cube"], "profile": "game"});
+    let plain = mcp.ok("measure", check.clone());
+    assert!(
+        plain
+            .text
+            .contains("6 faces have no area in UV space (no material here")
+            && plain.text.contains("0 warning(s)"),
+        "{}",
+        plain.text
+    );
+
+    // Once the material samples an image, collapsed UVs are a warning again.
+    mcp.ok(
+        "exec",
+        json!({"code": "t = D.objects['Cube'].material_slots[0].material.node_tree\nn = t.nodes.new('ShaderNodeTexImage')\nn.image = D.images.new('E2E_Tex', 8, 8)\nt.links.new(n.outputs[0], t.nodes['Principled BSDF'].inputs['Base Color'])"}),
+    );
+    let textured = mcp.ok("measure", check);
+    assert!(
+        textured
+            .text
+            .contains("WARN  6 faces have no area in UV space")
+            && textured.text.contains("1 warning(s)"),
+        "{}",
+        textured.text
+    );
+    mcp.ok("session", json!({"action": "close"}));
+}
